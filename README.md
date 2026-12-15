@@ -1,203 +1,199 @@
-# [ PAWN ]
+# [ PAWN ] v2
 
-> Conexión directa. Cifrado extremo a extremo. Sin servidores. Sin logs. Sin rastro.
+> Conexión directa. Cifrado extremo a extremo. Sin servidores propios. Sin logs. Sin rastro.
 
-Chat peer-to-peer encriptado en un único archivo HTML. Comunicación directa entre navegadores mediante WebRTC DataChannel con cifrado de extremo a extremo usando ECDH + AES-256-GCM a través de la Web Crypto API nativa del navegador.
-
-![Pantalla de inicio](img/setup.jpg)
+Chat peer-to-peer cifrado de extremo a extremo sobre WebRTC DataChannel, con **señalización híbrida serverless** (enlace/QR en 1 clic sobre relays efímeros Nostr cifrados + modo 100% offline sin relays), **Double Ratchet endurecido** y **verificación SAS vinculada a DTLS**. Disponible como **PWA instalable** y como **archivo HTML único autocontenido** (`pawn.html`).
 
 ---
 
-## ⚡ Características
+## ⚡ Novedades de PAWN v2
 
-- **🔒 Double Ratchet real (Signal Protocol)** — Ratchet asimétrico (ECDH P-256) + Ratchet simétrico (HKDF + HMAC-SHA256) + AES-256-GCM por cada mensaje.
-- **🛡️ Forward Secrecy & Break-in Recovery** — Claves efímeras de un solo uso que rotan continuamente; si una clave se compromete, los mensajes pasados y futuros quedan protegidos.
-- **🔗 P2P directo** — WebRTC DataChannel, sin servidores de aplicación intermedios.
-- **📄 Un solo archivo** — Todo en `p2p-chat.html`, sin dependencias externas ni librerías de terceros.
-- **🛡️ Verificación SAS (emojis)** — 7 emojis derivados criptográficamente del secreto compartido para confirmación visual anti-MITM.
-- **🔍 Anti-tampering en tiempo real** — Cálculo automático del hash SHA-256 del código HTML al cargarse.
-- **💓 Heartbeat Keep-Alive (15s)** — Latido silencioso en segundo plano que mantiene abiertos permanentemente los puertos NAT y el relay TURN sin cortes por inactividad.
-- **💀 Mensajes efímeros** — Autodestrucción por defecto (30s) y configurable (10s / 30s / 1min / 5min).
-- **✓✓ Estado de entrega** — Confirmación de recepción en tiempo real con acuses de recibo cifrados.
-- **🗜️ Tokens comprimidos** — Compresión Deflate nativa para tokens de conexión más cortos.
-- **🔄 Reconexión inteligente** — ICE restart automático + reconexión manual como respaldo conservando historial.
-- **⚙️ Soporte TURN dedicado** — Superación de NAT simétrico (redes 4G/5G, hotspots y corporativas) con opción de ocultar IP.
-- **📋 Telemetría en pantalla** — Consola de diagnóstico `[ 📋 DEBUG LOGS ]` con eventos WebRTC e ICE en tiempo real.
-- **📱 Responsive** — Optimizado para móviles y escritorio.
-- **🖤 Estética underground** — UI terminal monospace, fondo negro `#0a0a0a`, sin distracciones ni animaciones.
+### Señalización Híbrida Serverless («Conectar y Listo»)
+- **⚡ Modo 1 Clic (Nostr Efímero E2EE)** — Crea una sala y comparte el enlace (`#r=...&k=...`), el código QR o usa la Web Share API. Los mensajes de señalización (ofertas/respuestas SDP, candidatos Trickle ICE y configuración TURN opcional) viajan cifrados con **AES-256-GCM + AAD** usando la clave del `#fragment` URL (que nunca se envía al servidor HTTP y se limpia al instante de la barra de direcciones con `history.replaceState`) sobre múltiples relays Nostr públicos (`kind: 25050`, eventos efímeros sin persistencia) y etiquetas `#t` cegadas por SHA-256. En cuanto abre el DataChannel P2P, **todos los WebSockets de señalización se desconectan inmediatamente**.
+- **📴 Modo 100% Offline / Manual (Sin relays)** — Intercambio clásico en 2 pasos (Oferta / Respuesta) mediante QR + escáner de cámara (`BarcodeDetector` con respaldo `jsQR`) o copiar/pegar de tokens `PAWN1:` compactos con poda SDP y compresión `deflate-raw` acotada (límite anti-bomba de 64 KB).
 
----
+### WebRTC y Conectividad Móvil / Multi-Dispositivo
+- **🤝 WebRTC Perfect Negotiation** — Negociación simétrica (`polite`/`impolite`) sin colisiones: cualquiera de los dos extremos puede iniciar un ICE restart limpio tras un cambio de red (Wi-Fi ↔ 4G/5G).
+- **🌊 Trickle ICE + ICE Vanilla limpio** — Conexión en ~1–2 segundos en modo Nostr y recolección sin cortes prematuros en modo offline.
+- **🌐 Soporte TURN completo (UDP, TCP y TLS 443)** — Generación automática de URIs `turn:` (UDP/TCP) y `turns:...:443?transport=tcp` para atravesar NAT simétricos y redes móviles/corporativas estrictas.
+- **🔐 Propagación cifrada de TURN** — El anfitrión puede compartir su configuración TURN dentro del sobre cifrado de señalización para que el invitado móvil no tenga que configurar credenciales manualmente.
+- **🛡️ Modo `FORZAR RELAY` estricto** — Si se activa sin un servidor TURN válido, falla de forma explícita y nunca hace fallback silencioso a P2P/STUN. Con `forceRelay` activo se omiten todos los servidores STUN.
+- **💓 Heartbeat con detección real de caída y recuperación móvil** — `PING` cada 10s con timeout de liveness `PONG` de 25s, más recuperación activa al despertar la pestaña (`visibilitychange`), preservando intacto el estado del Double Ratchet durante los ICE restarts.
+- **📡 Inspector de ruta en vivo** — Muestra en tiempo real si el tráfico es `P2P Directo` o `TURN Relay (E2EE)` junto con el RTT vía `pc.getStats()`.
 
-## 🖥️ Capturas de Pantalla
-
-![Chat encriptado activo](img/chat.jpg)
-
----
-
-## 🚀 Cómo Usar
-
-### Requisitos
-- Navegador moderno (Chrome, Firefox, Edge, Safari).
-- Contexto seguro (`https://`, `localhost`, o `file://` en navegadores compatibles).
-
-### Conexión paso a paso
-
-1. **Peer A** abre `p2p-chat.html` → pulsa `[ CREAR SALA ]`.
-2. Espera a que se genere el token → lo copia y envía a **Peer B** por cualquier canal externo seguro.
-3. **Peer B** abre `p2p-chat.html` → pulsa `[ UNIRSE ]` → pega el token → pulsa `[ PROCESAR ]`.
-4. **Peer B** copia su token de respuesta generado → lo envía de vuelta a **Peer A**.
-5. **Peer A** pega la respuesta → pulsa `[ CONECTAR ]`.
-6. 🔐 **Chat cifrado activo** — verificad que el fingerprint y los **emojis SAS** coinciden en ambos lados.
-
-### Redes con NAT Simétrico (4G/5G / Hotspot móvil / Redes corporativas)
-Si estás en una red celular o compartiendo datos desde el móvil (donde el proveedor bloquea el paso directo P2P):
-1. Pulsa `[ ⚙ CONFIG RED ]` en la pantalla de inicio.
-2. Introduce la URL de tu servidor TURN y credenciales (ejemplo con coturn o servidor propio):
-   ```
-   URL:      turn:tu-servidor-turn.com:3478
-   Usuario:  tu_usuario
-   Password: tu_password
-   ```
-3. Opcionalmente marca `FORZAR RELAY` si deseas ocultar tu IP real (todo el tráfico viaja cifrado a través del relay).
-4. Ambos contactos deben configurar el mismo TURN antes de iniciar el intercambio.
+### Criptografía y Endurecimiento de Seguridad
+- **🔒 Double Ratchet completo (Signal Protocol)** —
+  - Derivación inicial de Root Key vía **HKDF-SHA256** combinando secreto ECDH + PSK de sala + separador de dominio (`PAWN-DR-INIT-v1`).
+  - Todas las claves ECDH P-256 generadas con **`extractable: false`** en Web Crypto API.
+  - **Commit atómico post-AES-GCM**: el estado del ratchet solo avanza si la verificación criptográfica del tag GCM tiene éxito (inmune a desincronización por paquetes corruptos o manipulados).
+  - Soporte de mensajes fuera de orden mediante **`MKSKIPPED`** acotado (`MAX_SKIP = 1000`, desalojo FIFO con borrado a cero).
+  - Cabecera canónica `{ dh, n, pn }` y versión de protocolo autenticadas como **AAD**; el texto, `id` y temporizador `eph` viajan dentro del texto cifrado.
+- **🛡️ Handshake Commit-then-Reveal + SAS vinculado a DTLS** —
+  - Intercambio `COMMIT -> KEY -> REVEAL` con comparación en tiempo constante (`timingSafeEqual`) para neutralizar ataques MITM por cumpleaños.
+  - Guardas anti-replay: rechaza cualquier reinyección de `COMMIT`/`KEY`/`REVEAL` una vez establecida la sesión.
+  - **SAS de 6 emojis** (diccionario de 64 emojis con etiquetas en español, ≥ 36 bits) + **fingerprint hexadecimal de 64 bits**, derivados sobre claves públicas de ambos pares, huellas DTLS SHA-256 del SDP, secreto ECDH y PSK.
+- **🧹 Purga real de memoria y DOM** —
+  - **Cero `innerHTML`** con datos de usuario o del peer (construcción segura con `createElement` + `textContent`).
+  - Los mensajes efímeros sobrescriben su texto y **eliminan completamente su nodo del DOM** (`el.remove()`) al llegar a 0.
+  - Puesta a cero (`zeroize` / `.fill(0)`) de buffers de claves (`RK`, `CKs`, `CKr`, claves saltadas, PSK) y limpieza automática al salir (`pagehide` / botón **Quemar sesión**).
+  - **CSP estricta** (`script-src 'self'` en la PWA y hash `'sha256-...'` exacto del script incrustado en el build single-file), sin handlers inline y sin almacenamiento persistente (`localStorage`/`IndexedDB`/cookies).
+  - Redacción automática de direcciones IPv4/IPv6 y credenciales TURN en el panel de diagnóstico (cero `console.log`).
 
 ---
 
-## 📖 Manual de Funciones
+## 🏗️ Arquitectura Modular
 
-### Cifrado e Integridad
-| Función | Descripción |
-|:---|:---|
-| **Double Ratchet** | Algoritmo criptográfico de rotación continua de claves (KDF Chain + DH Ratchet). Genera una clave AES única e irrepetible para cada mensaje. |
-| **Forward Secrecy** | Destrucción instantánea de cada clave de mensaje tras su uso. Si una clave fuese comprometida, ningún mensaje anterior puede descifrarse. |
-| **Break-in Recovery** | Recuperación post-compromiso mediante nuevos pares de claves ECDH generados en cada cambio de turno de conversación. |
-| **ECDH P-256** | Genera pares de claves asimétricas efímeras en RAM (Web Crypto API). Las claves privadas nunca viajan por la red. |
-| **AES-256-GCM** | Cifra cada mensaje con IV único de 96 bits y autenticación de integridad (AEAD). |
-| **HKDF-SHA256** | Expansión y derivación de la cadena raíz y cadenas simétricas de envío y recepción. |
-| **Fingerprint** | Hash hexadecimal SHA-256 del secreto compartido inicial (primeros 8 bytes). |
-| **Verificación SAS** | Secuencia de 7 emojis visuales derivados de los bytes 8-14 del secreto compartido para validación verbal anti-MITM. |
-| **Anti-tampering** | Hash SHA-256 calculado en tiempo real del código HTML de la aplicación para certificar que no ha sido modificado. |
-
-### Mensajes efímeros
-- Activado por defecto con temporizador de 30 segundos.
-- Selector configurable: 10s / 30s / 1min / 5min o desactivable mediante `[ EFÍMERO: ON/OFF ]`.
-- Countdown visible en cada mensaje `[28s]`. Al llegar a 0, el mensaje se destruye en ambos extremos.
-
-### Estado de entrega
-| Indicador | Significado |
-|:---|:---|
-| `✓` | Mensaje cifrado y enviado al canal de datos. |
-| `✓✓` (verde) | Confirmación ACK recibida del peer receptor. |
-
-### Heartbeat Keep-Alive
-- Envía un paquete microscópico silencioso (`PING`/`PONG`) cada 15 segundos.
-- Mantiene vivas las tablas NAT de routers/antenas móviles y el relay TURN, evitando desconexiones tras periodos de inactividad.
-
-### Consola de Diagnóstico (`[ 📋 DEBUG LOGS ]`)
-- Muestra en tiempo real la recolección de candidatos ICE (`[HOST]`, `[SRFLX]`, `[RELAY]`).
-- Registra cambios de estado de la conexión y errores de autenticación o red.
-
-### Reconexión
-- **Nivel 1 — Automática**: Detecta inestabilidades y ejecuta un ICE restart transparente vía DataChannel.
-- **Nivel 2 — Manual**: Si el canal se corta totalmente, despliega el panel de emergencia `> CONEXIÓN PERDIDA` para re-establecer el enlace manteniendo el historial de la conversación.
-
----
-
-## 🔐 Arquitectura de Seguridad
-
-```
-Mensaje de texto plano
-    ↓
-Capa 1: Cifrado aplicación (AES-256-GCM — Web Crypto API)
-    ↓
-Capa 2: Cifrado transporte (DTLS 1.3 — nativo WebRTC)
-    ↓
-Transmisión P2P directa (UDP / TURN Relay)
+```text
+pawn/
+├── index.html                  # Shell HTML con CSP estricta y metadatos PWA
+├── public/
+│   ├── manifest.webmanifest    # Manifiesto PWA instalable
+│   ├── sw.js                   # Service Worker offline-first (sin cachear #fragments ni WS)
+│   └── icon.svg                # Icono vectorial escudo/peón
+├── src/
+│   ├── crypto/                 # Double Ratchet, Commit-then-Reveal, SAS, AEAD señalización, deflate acotado
+│   ├── net/                    # ICE/TURN estricto, Nostr efímero, tokens offline, WebRTC Perfect Negotiation, PawnSession
+│   ├── ui/                     # DOM seguro, QR/escáner de cámara, vistas responsivas (dark/light)
+│   ├── styles/                 # Design tokens y layout mobile-first (100dvh + visualViewport)
+│   └── main.js                 # Punto de entrada, higiene de URL #fragment y registro SW
+├── tests/                      # Suite de tests unitarios con Vitest (crypto + net)
+├── vite.config.js              # Build PWA estática -> dist/
+├── vite.config.singlefile.js   # Build HTML único con hash CSP -> dist-single/pawn.html
+└── p2p-chat.html               # Versión monolítica legacy (v0.4, reemplazada por la arquitectura modular v2)
 ```
 
-### ¿Por qué doble capa?
-- **Capa 1** protege contra: servidores TURN comprometidos, señalización interceptada o espionaje en relays.
-- **Capa 2** protege contra: interceptación de red local, sniffing de paquetes y análisis de tráfico.
-
-### Filosofía zero-server
-- Sin servidor de señalización → sin registro de quién habla con quién.
-- Sin servidor de mensajes → sin almacenamiento ni metadatos.
-- Sin servidor de identidad → sin cuentas ni números de teléfono.
-- Las claves viven solo en la memoria RAM del navegador y se purgan al cerrar la pestaña.
+> **Nota sobre `p2p-chat.html`:** El archivo monolítico original `p2p-chat.html` corresponde a la versión legacy v0.4 y ha sido sustituido por la arquitectura modular v2 (`src/` + builds `dist/` y `dist-single/pawn.html`). Para despliegues nuevos o auditoría usa siempre el build v2.
 
 ---
 
-## 📋 Historial de Releases
+## 🛠️ Instalación, Desarrollo y Compilación
 
-### v0.4 — Double Ratchet (Fase 4 Completa)
-- 🔐 **Double Ratchet nativo (Signal Protocol)**: Implementación completa de rotación de claves en Web Crypto API (KDF Chain + DH Ratchet asimétrico).
-- 🛡️ **Forward Secrecy**: Clave AES-256-GCM efímera generada y destruida con cada mensaje enviado/recibido.
-- 🔄 **Break-in Recovery**: Autocuración post-compromiso mediante nuevos pares de claves ECDH generados dinámicamente en cada turno de conversación.
+Requisitos: **Node.js 22+** y **npm**.
 
-### v0.35 — Heartbeat Keep-Alive
-- 💓 Latido silencioso de 15s (`PING`/`PONG`) para mantener puertos NAT y TURN abiertos indefinidamente.
-- Prevención de desconexiones por inactividad en reposo.
+```bash
+# 1. Instalar dependencias
+npm install
 
-### v0.34 — Protección de Handshake Inicial
-- Control de estado `sessionActive` para evitar falsas alarmas de reconexión durante el intercambio de tokens.
+# 2. Servidor de desarrollo local (Vite)
+npm run dev
 
-### v0.33 — Optimización ICE y Relay Inmediato
-- Priorización en el milisegundo 0 del servidor TURN propio.
-- Detección y empaquetado inteligente del candidato `[RELAY]`.
+# 3. Ejecutar la suite completa de tests unitarios (Vitest)
+npm test
 
-### v0.32 — Consola de Diagnóstico en Pantalla
-- Panel `[ 📋 DEBUG LOGS ]` con telemetría de eventos WebRTC e ICE en vivo.
+# 4. Compilar la PWA estática (salida en dist/)
+npm run build
 
-### v0.31 — Corrección de Binding en Coturn
-- Habilitación de STUN/TURN binding en el VPS y soporte multiruta UDP/TCP.
+# 5. Compilar el archivo HTML único autocontenido (salida en dist-single/pawn.html)
+npm run build:singlefile
+```
 
-### v0.3 — Seguridad Avanzada (Fase 4 Inicial)
-- 🛡️ **Verificación SAS**: 7 emojis criptográficos anti-MITM.
-- 🔍 **Anti-tampering**: Cálculo y visualización en tiempo real del hash SHA-256 de integridad.
-
-### v0.24 — Servidor TURN Propio
-- Despliegue y configuración de `coturn` en VPS privado con política zero-logs.
-
-### v0.23 — Renombrado Oficial a PAWN
-- Rebranding completo de la aplicación a **`[ PAWN ]`**.
-
-### v0.22 — Documentación y Capturas
-- Creación de `README.md` exhaustivo con arquitectura, manual y capturas.
-
-### v0.21 — Soporte TURN
-- Panel `[ ⚙ CONFIG RED ]` para configurar servidor TURN y modo forzar relay.
-
-### v0.2 — Fase 2 Completa
-- 🗜️ Compresión de tokens SDP (Deflate nativo, ~40-60% más cortos).
-- ✓✓ Estado de entrega (enviado / recibido).
-- 🔄 Reconexión inteligente en 2 niveles (automática + manual).
-- 💀 Mensajes efímeros con countdown (30s por defecto).
-- ✏️ Indicador de escritura.
-- 📌 Notificación en título de pestaña.
-- 🖤 UI underground: monospace, tema oscuro, sin animaciones.
-
-### v0.1 — Versión Beta
-- Conexión WebRTC P2P con señalización manual (copy-paste).
-- Cifrado E2E: ECDH P-256 + AES-256-GCM + HKDF-SHA256.
-- Verificación visual por fingerprint.
+### Dos formatos de distribución
+1. **PWA estática (`dist/`)**: Ideal para desplegar en GitHub Pages, Cloudflare Pages o cualquier hosting estático HTTPS. Incluye soporte offline vía `sw.js`, cámara para escanear QR, Web Share API y portapapeles completo en móviles.
+2. **Archivo único autocontenido (`dist-single/pawn.html`)**: Todo el código JS/CSS empaquetado en un solo HTML con hash CSP `'sha256-...'` calculado automáticamente en compilación, apto para distribución offline y verificación externa mediante `sha256sum`.
 
 ---
 
-## 🗺️ Estado del Proyecto y Roadmap
+## 📖 Manual de Uso
 
-### Funcionalidades Implementadas y Validadas:
-- [x] **Conexión P2P Serverless**: WebRTC DataChannel por copy-paste de tokens.
-- [x] **Cifrado Double Ratchet**: Rotación per-message de claves con Forward Secrecy y Break-in Recovery (Signal Protocol).
-- [x] **Cifrado E2E Autenticado**: ECDH P-256 + HKDF-SHA256 + HMAC + AES-256-GCM.
-- [x] **Compresión de tokens**: Reducción del tamaño del SDP con Deflate nativo.
-- [x] **Mensajes efímeros**: Autodestrucción automática y temporizador configurable.
-- [x] **Confirmación de entrega**: Checks `✓` y `✓✓` en tiempo real.
-- [x] **Verificación SAS**: Secuencia de 7 emojis anti-MITM derivados del hash de sesión.
-- [x] **Anti-tampering**: Hash SHA-256 del código fuente en tiempo real.
-- [x] **Relay TURN Propio**: Superación de NAT simétrico (Hotspot/5G/Fibra) en VPS privado.
-- [x] **Heartbeat Keep-Alive**: Prevención de cortes de conexión tras periodos de inactividad.
-- [x] **Telemetría en vivo**: Consola de logs de diagnóstico en pantalla.
-- [x] **Licenciamiento libre**: GNU General Public License v3.0 (GPLv3).
+### 1. Requisitos y cómo abrir PAWN
+- **Navegadores compatibles**: Chrome, Firefox, Edge y Safari modernos (escritorio, Android e iOS).
+- **Acceso recomendado (PWA en HTTPS)**: abre la URL desplegada en tu móvil u ordenador. Puedes instalarla como app nativa desde el menú del navegador (*«Añadir a pantalla de inicio»* en iOS/Android o *«Instalar PAWN»* en escritorio).
+- **Uso sin conexión (`pawn.html`)**: también puedes abrir `dist-single/pawn.html` directamente en el navegador. Ten en cuenta que abrir archivos vía `file://` restringe en algunos móviles el acceso a la cámara o al portapapeles; para móvil↔móvil o móvil↔PC se recomienda usar la versión HTTPS/PWA.
+
+---
+
+### 2. Conexión rápida en 1 clic («Conectar y Listo»)
+Funciona indistintamente entre **ordenador↔ordenador**, **móvil↔móvil** y **móvil↔ordenador**:
+
+1. **Crear sala (Anfitrión / Peer A)**:
+   - Pulsa **Crear Sala Privada** en la pantalla inicial.
+   - Se mostrará al instante un **código QR de alto contraste**, un **enlace de invitación** (`#r=...&k=...`) y una **referencia visual de sala** (`XXX-XXX`).
+   - Comparte la invitación con tu contacto:
+     - **En persona o móvil↔PC**: deja que la otra persona escanee el **código QR** en pantalla.
+     - **A distancia**: pulsa **Compartir** (Web Share API en móvil) o **Copiar enlace** y envíalo por tu canal habitual.
+   - > **Nota**: la referencia visual `XXX-XXX` sirve solo para identificar la sala visualmente; para conectarse es necesario el **enlace completo o el QR**, ya que contienen la clave secreta de 256 bits (`#k=...`).
+
+2. **Unirse a la sala (Invitado / Peer B)**:
+   - **Desde el enlace**: simplemente ábrelo en tu navegador. PAWN lee la clave del fragmento `#`, la elimina al instante de la barra de direcciones (`history.replaceState`) y se conecta automáticamente.
+   - **Desde la pantalla principal**: pega el enlace de invitación en el campo *«Unirse a Sala»* y pulsa **Unirse**, o pulsa **Escanear QR** para apuntar con la cámara al QR del anfitrión.
+
+3. **Progreso automático**:
+   - El indicador de 4 etapas avanza solo: `Sala lista` → `Contacto unido` → `Conectando P2P` → `Cifrado`.
+   - En ~1–2 segundos el chat queda operativo y **todas las conexiones con los relays de señalización se cierran automáticamente**.
+   - Puedes pulsar **Cancelar / Volver** en cualquier momento antes de conectar.
+
+---
+
+### 3. Modo Offline / Manual (100% sin relays)
+Ideal para redes locales, entornos aislados o cuando no quieres usar ningún relay público de señalización:
+
+1. En la pantalla principal selecciona **Modo Offline / Manual (Sin relays)**.
+2. **Paso 1 — Peer A (Oferta)**: pulsa **Generar Oferta**. Se crea un token compacto `PAWN1:...` junto con su código QR. Compártelo o muéstralo a Peer B.
+3. **Paso 2 — Peer B (Respuesta)**: entra en la pestaña **Responder**, pulsa **Escanear QR** o **Pegar** el token de oferta de Peer A y genera la **Respuesta** (`PAWN1:...`).
+4. **Paso 3 — Peer A (Completar)**: escanea o pega la respuesta de Peer B y pulsa **Conectar**. Si pegas por error tu propia oferta o un token incompleto, la app te avisará con un mensaje claro.
+
+---
+
+### 4. Verificación de Seguridad (Anti-MITM) e Inspector
+Una vez dentro del chat:
+
+1. Pulsa la **Píldora de Seguridad** (`🔒 Verificar`, en ámbar) en la barra superior.
+2. Se abrirá el **Inspector de Sesión** (panel lateral desplegable en escritorio o hoja inferior en móvil) con:
+   - **6 emojis SAS con sus etiquetas en español** (p. ej., `🦊 Zorro`, `⚓ Ancla`, …).
+   - **Fingerprint hexadecimal de 64 bits**.
+   - **Ruta de red en vivo**: indica si el tráfico es `P2P Directo` o `TURN Relay (E2EE)` junto con la latencia (`RTT`).
+3. Compara en voz alta o por un segundo canal que los 6 emojis coinciden exactamente en ambos dispositivos y pulsa **Confirmar coincidencia**. La píldora pasará a **`🔒 Verificado`** (verde esmeralda).
+
+---
+
+### 5. Controles durante el Chat
+| Control | Qué hace |
+| :--- | :--- |
+| **⏱ Efímero (`10s` / `30s` / `1m` / `5m` / `OFF`)** | Activa la autodestrucción de mensajes (por defecto `30s`). Cada burbuja muestra su cuenta atrás y, al llegar a `0`, sobrescribe el texto y **elimina el nodo del DOM**. |
+| **Estado de entrega (`✓` / `✓✓`)** | `✓` indica mensaje cifrado y enviado; `✓✓` (verde) confirma acuse de recibo autenticado del otro extremo. |
+| **Indicador de escritura** | Burbuja animada de 3 puntos mientras la otra persona escribe. |
+| **Tema Oscuro / Claro** | Botón en la cabecera para alternar entre modo oscuro (por defecto) y modo claro sin guardar preferencias en disco. |
+| **Reconexión inteligente** | Si cambias de Wi-Fi a 4G/5G o bloqueas el móvil, PAWN detecta la caída (heartbeat `PING`/`PONG`) y ejecuta un ICE restart transparente **conservando las claves del Double Ratchet**. |
+| **🔥 Quemar sesión** | Cierra inmediatamente WebRTC y la señalización, borra todos los mensajes de la pantalla, pone a cero las claves en RAM y vuelve a la pantalla inicial. También ocurre automáticamente al cerrar la pestaña (`pagehide`). |
+
+---
+
+### 6. Configuración de Red (4G/5G, NAT Simétrico y TURN)
+En redes móviles (4G/5G) o Wi-Fi corporativas con NAT simétrico, el paso P2P directo puede estar bloqueado por el operador. En ese caso:
+
+1. Pulsa **⚙ Red** en la barra superior antes de crear la sala.
+2. Introduce los datos de tu servidor TURN (por ejemplo, una instancia propia de `coturn`):
+   - **URL TURN**: `turn:tu-servidor.com:3478` (PAWN añade automáticamente variantes UDP, TCP y `turns:443` sobre TLS).
+   - **Usuario** y **Contraseña**.
+3. Opciones recomendadas:
+   - **Compartir TURN cifrado con el contacto**: envía esta configuración dentro del sobre cifrado de señalización para que el invitado (especialmente en móvil) se conecte sin escribir nada.
+   - **Forzar Relay (ocultar IP)**: obliga a que todo el tráfico pase por el TURN y desactiva por completo STUN. Si activas esta casilla sin un TURN válido, PAWN bloqueará la conexión para evitar fugas de IP real.
+4. *(Opcional)* También puedes personalizar la lista de **relays Nostr** desde este mismo panel y consultar el registro de eventos (con IPs y credenciales redactadas) en **Diagnóstico**.
+
+---
+
+### 7. Solución de problemas frecuentes
+- **Se queda en «Conectando P2P» más de 12 segundos**: lo más habitual en 4G/5G o redes de oficina es un NAT simétrico. Configura un servidor TURN en **⚙ Red** y activa *Compartir TURN cifrado*.
+- **No se abre la cámara al pulsar «Escanear QR»**: asegúrate de estar en `https://` (o `localhost`) y haber concedido permiso de cámara al navegador; siempre puedes usar el botón **Pegar** como alternativa.
+- **Error al activar «Forzar Relay»**: es intencional por seguridad — introduce primero una URL TURN válida antes de marcar *Forzar Relay*.
+- **El enlace muestra solo `#r=...&k=...` al abrir `pawn.html` local**: al ejecutarse desde `file://` no existe dominio web; el invitado puede abrir su propio `pawn.html` y pegar ese fragmento `#r=...&k=...` directamente en *Unirse a Sala*.
+
+---
+
+## 🔐 Capas de Seguridad
+
+```text
+Mensaje + metadatos { text, id, eph }
+    ↓
+Capa 1: Double Ratchet (ECDH P-256 no extraíble + HKDF-SHA256 + AES-256-GCM con AAD)
+    ↓
+Capa 2: DTLS 1.3 nativo de WebRTC (huellas DTLS vinculadas al SAS)
+    ↓
+Transporte P2P directo (UDP) o TURN Relay (UDP / TCP / TLS 443)
+```
+
+- **Sin cuentas, sin backend propio, sin base de datos y sin telemetría.**
+- Todas las claves viven únicamente en RAM y se borran a cero al quemar la sesión o cerrar la pestaña.
 
 ---
 
@@ -205,7 +201,7 @@ Transmisión P2P directa (UDP / TURN Relay)
 
 Este proyecto está bajo la licencia **GNU General Public License v3.0 (GPLv3)**. Consulta el archivo [LICENSE](LICENSE) para más detalles.
 
-```
+```text
 [ PAWN ] - Peer-to-Peer Encrypted Zero-Server Chat
 Copyright (C) 2026 David Osuna Calle (dodecaneser)
 

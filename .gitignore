@@ -13,3 +13,9 @@ Thumbs.db
 .idea/
 *.swp
 *.bak
+
+# Dependencies and build outputs
+node_modules/
+dist/
+dist-single/
+

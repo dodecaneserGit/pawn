@@ -1,0 +1,148 @@
+/* PAWN Design System Tokens — Signal/Proton-inspired Dark (default) & Light themes */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Core Surfaces */
+  --bg-canvas: #0B0F14;
+  --bg-surface: #131A22;
+  --bg-elevated: #1B2430;
+  --bg-hover: #222D3C;
+  --bg-input: #0F151D;
+  --bg-overlay: rgba(5, 8, 12, 0.72);
+
+  /* Borders */
+  --border-subtle: #1E2937;
+  --border-default: #263242;
+  --border-strong: #36475C;
+
+  /* Text */
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+  --text-inverse: #0B0F14;
+
+  /* Security Emerald Accent */
+  --accent: #10B981;
+  --accent-hover: #059669;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+  --accent-border: rgba(16, 185, 129, 0.35);
+
+  /* Message Bubbles */
+  --bubble-out: #134E4A;
+  --bubble-out-text: #F8FAFC;
+  --bubble-out-meta: rgba(248, 250, 252, 0.72);
+  --bubble-in: #1B2430;
+  --bubble-in-text: #F1F5F9;
+  --bubble-in-meta: #94A3B8;
+
+  /* Semantic */
+  --warn: #F59E0B;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(245, 158, 11, 0.35);
+  --danger: #EF4444;
+  --danger-hover: #DC2626;
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --danger-border: rgba(239, 68, 68, 0.35);
+  --info: #38BDF8;
+  --info-soft: rgba(56, 189, 248, 0.14);
+
+  /* Shadows */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.56);
+
+  /* Focus */
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Core Surfaces */
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F1F5F9;
+  --bg-hover: #E2E8F0;
+  --bg-input: #FFFFFF;
+  --bg-overlay: rgba(15, 23, 42, 0.45);
+
+  /* Borders */
+  --border-subtle: #E2E8F0;
+  --border-default: #CBD5E1;
+  --border-strong: #94A3B8;
+
+  /* Text */
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --text-inverse: #FFFFFF;
+
+  /* Security Emerald Accent */
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.11);
+  --accent-border: rgba(5, 150, 105, 0.32);
+
+  /* Message Bubbles */
+  --bubble-out: #0F766E;
+  --bubble-out-text: #FFFFFF;
+  --bubble-out-meta: rgba(255, 255, 255, 0.78);
+  --bubble-in: #F1F5F9;
+  --bubble-in-text: #0F172A;
+  --bubble-in-meta: #64748B;
+
+  /* Semantic */
+  --warn: #D97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --warn-border: rgba(217, 119, 6, 0.32);
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --danger-soft: rgba(220, 38, 38, 0.11);
+  --danger-border: rgba(220, 38, 38, 0.32);
+  --info: #0284C7;
+  --info-soft: rgba(2, 132, 199, 0.11);
+
+  /* Shadows */
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.10);
+  --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.16);
+
+  /* Focus */
+  --focus-ring: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--accent);
+}
+
+:root {
+  /* Typography */
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Spacing (4px scale) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* Radii */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-bubble: 18px;
+  --radius-pill: 9999px;
+
+  /* Touch & Layout */
+  --touch-min: 44px;
+  --header-height: 56px;
+  --inspector-width: 320px;
+
+  /* Dynamic viewport height synced by JS visualViewport */
+  --app-height: 100dvh;
+
+  /* Transitions */
+  --t-fast: 140ms ease;
+  --t-med: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PAWN">
+  <defs>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="shieldBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#13222A" />
+      <stop offset="100%" stop-color="#0B0F14" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0B0F14" />
+  <path
+    d="M256 64L412 126V250C412 350 344 424 256 452C168 424 100 350 100 250V126L256 64Z"
+    fill="url(#shieldBg)"
+    stroke="url(#emeraldGrad)"
+    stroke-width="20"
+    stroke-linejoin="round"
+  />
+  <g fill="url(#emeraldGrad)">
+    <circle cx="256" cy="176" r="38" />
+    <path d="M214 226H298C304 226 308 231 306 237L298 250H214L206 237C204 231 208 226 214 226Z" />
+    <path d="M226 258H286L304 336H208L226 258Z" />
+    <rect x="184" y="346" width="144" height="28" rx="14" />
+  </g>
+</svg>
