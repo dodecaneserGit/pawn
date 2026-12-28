@@ -2,24 +2,28 @@
 
 > Conexión directa. Cifrado extremo a extremo. Sin servidores propios. Sin logs. Sin rastro.
 
-Chat peer-to-peer cifrado de extremo a extremo sobre WebRTC DataChannel, con **señalización híbrida serverless** (enlace/QR en 1 clic sobre relays efímeros Nostr cifrados + modo 100% offline sin relays), **Double Ratchet endurecido** y **verificación SAS vinculada a DTLS**. Disponible como **PWA instalable** y como **archivo HTML único autocontenido** (`pawn.html`).
+Chat peer-to-peer cifrado de extremo a extremo sobre WebRTC DataChannel, con **cascada de transporte serverless en 3 niveles** (`P2P Directo` → `TURN Relay` → `Relay Efímero E2EE` automático sobre WSS 443 para VPN y 4G/5G), **modo 100% offline sin relays**, **Double Ratchet endurecido** y **verificación SAS**. Disponible como **PWA instalable** y como **archivo HTML único autocontenido** (`pawn.html`).
 
 ---
 
 ## ⚡ Novedades de PAWN v2
 
 ### Señalización Híbrida Serverless («Conectar y Listo»)
-- **⚡ Modo 1 Clic (Nostr Efímero E2EE)** — Crea una sala y comparte el enlace (`#r=...&k=...`), el código QR o usa la Web Share API. Los mensajes de señalización (ofertas/respuestas SDP, candidatos Trickle ICE y configuración TURN opcional) viajan cifrados con **AES-256-GCM + AAD** usando la clave del `#fragment` URL (que nunca se envía al servidor HTTP y se limpia al instante de la barra de direcciones con `history.replaceState`) sobre múltiples relays Nostr públicos (`kind: 25050`, eventos efímeros sin persistencia) y etiquetas `#t` cegadas por SHA-256. En cuanto abre el DataChannel P2P, **todos los WebSockets de señalización se desconectan inmediatamente**.
+- **⚡ Modo 1 Clic (Nostr Efímero E2EE)** — Crea una sala y comparte el enlace (`#r=...&k=...`), el código QR o usa la Web Share API. Los mensajes de señalización (ofertas/respuestas SDP, candidatos Trickle ICE en lote `ice-batch` y configuración TURN opcional) viajan cifrados con **AES-256-GCM + AAD** usando la clave del `#fragment` URL (que nunca se envía al servidor HTTP y se limpia al instante de la barra de direcciones con `history.replaceState`) sobre 5 relays Nostr públicos verificados (`kind: 25050`, eventos efímeros sin persistencia: `nos.lol`, `relay.primal.net`, `relay.snort.social`, `nostr.bitcoiner.social`, `offchain.pub`) y etiquetas `#t` cegadas por SHA-256. En cuanto abre el DataChannel P2P, **todos los WebSockets de señalización se desconectan inmediatamente**.
 - **📴 Modo 100% Offline / Manual (Sin relays)** — Intercambio clásico en 2 pasos (Oferta / Respuesta) mediante QR + escáner de cámara (`BarcodeDetector` con respaldo `jsQR`) o copiar/pegar de tokens `PAWN1:` compactos con poda SDP y compresión `deflate-raw` acotada (límite anti-bomba de 64 KB).
+
+### Cascada de Transporte de 3 Niveles (VPN + 4G/5G Ready)
+1. **Nivel 1 — `P2P Directo` (WebRTC)**: conexión directa UDP/ICE entre ambos dispositivos; cierra todos los WebSockets al conectar.
+2. **Nivel 2 — `TURN Relay` (opcional)**: soporta tanto **Usuario y contraseña** estáticos como **`Auth Secret` (`coturn` `use-auth-secret`, HMAC-SHA1)**, con botón de visibilidad de contraseña y prueba en vivo **Probar servidor TURN**.
+3. **Nivel 3 — `Relay Efímero (E2EE)` automático (WSS 443)**: si P2P y TURN fallan (típico con **Firefox + VPN + NAT simétrico 4G/5G**), conmuta automáticamente a un túnel cifrado sobre los relays Nostr efímeros `kind: 25050` por puerto `443`, manteniendo intacto el **Double Ratchet (AES-256-GCM + AAD + SAS)** dentro del sobre cifrado `PSK` y cero almacenamiento. También puede activarse directamente con **Usar Relay Efímero directo (modo VPN estricto)**. *(Se desactiva estrictamente si se marca **Forzar TURN Relay**).*
 
 ### WebRTC y Conectividad Móvil / Multi-Dispositivo
 - **🤝 WebRTC Perfect Negotiation** — Negociación simétrica (`polite`/`impolite`) sin colisiones: cualquiera de los dos extremos puede iniciar un ICE restart limpio tras un cambio de red (Wi-Fi ↔ 4G/5G).
-- **🌊 Trickle ICE + ICE Vanilla limpio** — Conexión en ~1–2 segundos en modo Nostr y recolección sin cortes prematuros en modo offline.
-- **🌐 Soporte TURN completo (UDP, TCP y TLS 443)** — Generación automática de URIs `turn:` (UDP/TCP) y `turns:...:443?transport=tcp` para atravesar NAT simétricos y redes móviles/corporativas estrictas.
-- **🔐 Propagación cifrada de TURN** — El anfitrión puede compartir su configuración TURN dentro del sobre cifrado de señalización para que el invitado móvil no tenga que configurar credenciales manualmente.
-- **🛡️ Modo `FORZAR RELAY` estricto** — Si se activa sin un servidor TURN válido, falla de forma explícita y nunca hace fallback silencioso a P2P/STUN. Con `forceRelay` activo se omiten todos los servidores STUN.
-- **💓 Heartbeat con detección real de caída y recuperación móvil** — `PING` cada 10s con timeout de liveness `PONG` de 25s, más recuperación activa al despertar la pestaña (`visibilitychange`), preservando intacto el estado del Double Ratchet durante los ICE restarts.
-- **📡 Inspector de ruta en vivo** — Muestra en tiempo real si el tráfico es `P2P Directo` o `TURN Relay (E2EE)` junto con el RTT vía `pc.getStats()`.
+- **🌊 Trickle ICE en lote + ICE Vanilla limpio** — Agrupación `ice-batch` con almacenamiento temporal de candidatos remotos tempranos para evitar carreras en redes lentas o móviles.
+- **🌐 Soporte TURN completo (UDP, TCP y TLS 443)** — Normalización de URIs `turn:` / `turns:` (sin auto-añadir `turns:<IP>:443` en IPs literales sin certificado TLS), soporte `static` y `use-auth-secret` (HMAC-SHA1 con TTL de 1 h), y propagación cifrada de credenciales temporales (nunca se comparte el `static-auth-secret` con el invitado).
+- **🛡️ Modo `Forzar TURN Relay` estricto** — Si se activa sin un servidor TURN válido, falla de forma explícita, omite STUN y desactiva el respaldo automático para evitar fugas de IP real.
+- **💓 Heartbeat con detección real de caída y recuperación móvil** — `PING`/`PONG` adaptativo con reconexión automática tanto en WebRTC (ICE restart) como en Relay Efímero E2EE (`visibilitychange`), preservando intacto el estado del Double Ratchet.
+- **📡 Inspector de ruta en vivo** — Muestra en tiempo real si el tráfico es `P2P Directo`, `TURN Relay` o `Relay Efímero (E2EE)` junto con el RTT.
 
 ### Criptografía y Endurecimiento de Seguridad
 - **🔒 Double Ratchet completo (Signal Protocol)** —
@@ -141,7 +145,7 @@ Una vez dentro del chat:
 2. Se abrirá el **Inspector de Sesión** (panel lateral desplegable en escritorio o hoja inferior en móvil) con:
    - **6 emojis SAS con sus etiquetas en español** (p. ej., `🦊 Zorro`, `⚓ Ancla`, …).
    - **Fingerprint hexadecimal de 64 bits**.
-   - **Ruta de red en vivo**: indica si el tráfico es `P2P Directo` o `TURN Relay (E2EE)` junto con la latencia (`RTT`).
+   - **Ruta de red en vivo**: indica si el tráfico es `P2P Directo`, `TURN Relay` o `Relay Efímero (E2EE)` junto con la latencia (`RTT`).
 3. Compara en voz alta o por un segundo canal que los 6 emojis coinciden exactamente en ambos dispositivos y pulsa **Confirmar coincidencia**. La píldora pasará a **`🔒 Verificado`** (verde esmeralda).
 
 ---
@@ -153,29 +157,39 @@ Una vez dentro del chat:
 | **Estado de entrega (`✓` / `✓✓`)** | `✓` indica mensaje cifrado y enviado; `✓✓` (verde) confirma acuse de recibo autenticado del otro extremo. |
 | **Indicador de escritura** | Burbuja animada de 3 puntos mientras la otra persona escribe. |
 | **Tema Oscuro / Claro** | Botón en la cabecera para alternar entre modo oscuro (por defecto) y modo claro sin guardar preferencias en disco. |
-| **Reconexión inteligente** | Si cambias de Wi-Fi a 4G/5G o bloqueas el móvil, PAWN detecta la caída (heartbeat `PING`/`PONG`) y ejecuta un ICE restart transparente **conservando las claves del Double Ratchet**. |
+| **Reconexión inteligente** | Si cambias de Wi-Fi a 4G/5G o bloqueas el móvil, PAWN detecta la caída (heartbeat `PING`/`PONG`) y ejecuta un ICE restart (o reconexión WSS en modo Relay Efímero) **conservando las claves del Double Ratchet**. |
 | **🔥 Quemar sesión** | Cierra inmediatamente WebRTC y la señalización, borra todos los mensajes de la pantalla, pone a cero las claves en RAM y vuelve a la pantalla inicial. También ocurre automáticamente al cerrar la pestaña (`pagehide`). |
 
 ---
 
-### 6. Configuración de Red (4G/5G, NAT Simétrico y TURN)
-En redes móviles (4G/5G) o Wi-Fi corporativas con NAT simétrico, el paso P2P directo puede estar bloqueado por el operador. En ese caso:
+### 6. Configuración de Red (VPN, 4G/5G, NAT Simétrico y TURN)
+Con **Respaldo automático VPN / 4G / 5G** activado por defecto, PAWN **no requiere configurar ningún servidor TURN** para funcionar detrás de VPN (incluyendo **Firefox + VPN**) o datos móviles:
 
+- **Respaldo automático VPN / 4G / 5G** *(activo por defecto)*: si P2P directo y TURN fallan en los primeros segundos, cambia automáticamente a **Relay Efímero (E2EE)** sobre `wss://` puerto `443`.
+- **Usar Relay Efímero directo (modo VPN estricto)**: omite el intento P2P inicial y conecta al instante por `wss://` `443` con Double Ratchet (útil si siempre usas VPN restrictiva y no quieres esperar el timeout ICE).
+
+Si prefieres usar tu **propio servidor TURN** (por ejemplo, `coturn`):
 1. Pulsa **⚙ Red** en la barra superior antes de crear la sala.
-2. Introduce los datos de tu servidor TURN (por ejemplo, una instancia propia de `coturn`):
-   - **URL TURN**: `turn:tu-servidor.com:3478` (PAWN añade automáticamente variantes UDP, TCP y `turns:443` sobre TLS).
-   - **Usuario** y **Contraseña**.
-3. Opciones recomendadas:
-   - **Compartir TURN cifrado con el contacto**: envía esta configuración dentro del sobre cifrado de señalización para que el invitado (especialmente en móvil) se conecte sin escribir nada.
-   - **Forzar Relay (ocultar IP)**: obliga a que todo el tráfico pase por el TURN y desactiva por completo STUN. Si activas esta casilla sin un TURN válido, PAWN bloqueará la conexión para evitar fugas de IP real.
-4. *(Opcional)* También puedes personalizar la lista de **relays Nostr** desde este mismo panel y consultar el registro de eventos (con IPs y credenciales redactadas) en **Diagnóstico**.
+2. Introduce la **URL TURN**: `turn:tu-servidor.com:3478` o `turns:tu-servidor.com:443`.
+3. Elige el modo de autenticación en las pestañas:
+   - **Usuario y contraseña**: credenciales estáticas (`lt-cred-mech`).
+   - **Auth Secret (`coturn`)**: pega tu `static-auth-secret` (`use-auth-secret`). PAWN genera credenciales temporales HMAC-SHA1 (1 h) en tu dispositivo y **nunca comparte el secreto con el invitado**.
+   - Ambos campos incluyen botón de **mostrar/ocultar contraseña**.
+4. Pulsa **Probar servidor TURN** para verificar conectividad y credenciales en vivo (latencia y protocolo o error exacto `401` / timeout).
+5. Opciones adicionales:
+   - **Compartir TURN cifrado con el contacto**: envía las credenciales (temporales si usas `Auth Secret`) dentro del sobre cifrado de señalización para que el invitado móvil no tenga que configurar nada.
+   - **Forzar TURN Relay (ocultar IP al par)**: obliga a usar TURN, omite STUN y **desactiva el respaldo automático**. Exige un TURN válido.
+6. *(Opcional)* También puedes personalizar la lista de **relays Nostr** desde este mismo panel y consultar el registro de eventos (con IPs y credenciales redactadas) en **Diagnóstico**.
 
 ---
 
 ### 7. Solución de problemas frecuentes
-- **Se queda en «Conectando P2P» más de 12 segundos**: lo más habitual en 4G/5G o redes de oficina es un NAT simétrico. Configura un servidor TURN en **⚙ Red** y activa *Compartir TURN cifrado*.
+- **Firefox + VPN o 4G/5G**: el respaldo automático cambia a **Relay Efímero (E2EE)** sin configurar nada. Si tarda en intentar P2P primero, activa **Usar Relay Efímero directo (modo VPN estricto)** en **⚙ Red**.
+- **Error `401 Unauthorized` al probar tu servidor `coturn`**: el servidor es alcanzable pero las credenciales o el modo de autenticación no coinciden en `/etc/turnserver.conf`. Comprueba en tu VPS con:
+  `sudo grep -E '^(lt-cred-mech|use-auth-secret|static-auth-secret|user=|realm=)' /etc/turnserver.conf`
+- **No se ven los últimos cambios en GitHub Pages**: recarga con **`Ctrl+F5`** (o cierra y reabre la pestaña) para actualizar el Service Worker (`pawn-shell-v2`).
 - **No se abre la cámara al pulsar «Escanear QR»**: asegúrate de estar en `https://` (o `localhost`) y haber concedido permiso de cámara al navegador; siempre puedes usar el botón **Pegar** como alternativa.
-- **Error al activar «Forzar Relay»**: es intencional por seguridad — introduce primero una URL TURN válida antes de marcar *Forzar Relay*.
+- **Error al activar «Forzar TURN Relay»**: es intencional por seguridad — introduce primero una URL TURN válida antes de marcar *Forzar TURN Relay*.
 - **El enlace muestra solo `#r=...&k=...` al abrir `pawn.html` local**: al ejecutarse desde `file://` no existe dominio web; el invitado puede abrir su propio `pawn.html` y pegar ese fragmento `#r=...&k=...` directamente en *Unirse a Sala*.
 
 ---
@@ -187,9 +201,9 @@ Mensaje + metadatos { text, id, eph }
     ↓
 Capa 1: Double Ratchet (ECDH P-256 no extraíble + HKDF-SHA256 + AES-256-GCM con AAD)
     ↓
-Capa 2: DTLS 1.3 nativo de WebRTC (huellas DTLS vinculadas al SAS)
+Capa 2: DTLS 1.3 (en P2P / TURN)  ó  Sobre PSK AES-256-GCM + AAD (en Relay Efímero E2EE)
     ↓
-Transporte P2P directo (UDP) o TURN Relay (UDP / TCP / TLS 443)
+Transporte: P2P Directo (UDP) → TURN Relay (UDP/TCP/TLS 443) → Relay Efímero (WSS 443)
 ```
 
 - **Sin cuentas, sin backend propio, sin base de datos y sin telemetría.**
