@@ -6,6 +6,9 @@ export {
   DEFAULT_STUN_SERVERS,
   buildTurnUrls,
   buildIceConfig,
+  generateTurnRestCredentials,
+  resolveIceConfig,
+  testTurnServer,
   redactLog,
 } from './ice.js';
 
@@ -17,6 +20,12 @@ export {
   verifyNostrEvent,
   NostrSignaling,
 } from './nostr-signaling.js';
+
+export {
+  FALLBACK_DTLS_TAG,
+  FALLBACK_PING_INTERVAL_MS,
+  NostrFallbackTransport,
+} from './nostr-transport.js';
 
 export {
   OFFLINE_TOKEN_PREFIX,

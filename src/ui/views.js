@@ -14,11 +14,12 @@ import {
   formatCountdown,
 } from './dom.js';
 import { renderQrToCanvas, startQrScanner } from './qr.js';
+import { resolveIceConfig, testTurnServer } from '../net/index.js';
 
 /**
  * Top bar for Landing / Waiting / Offline views.
  */
-export function renderTopBar({ theme, onToggleTheme, onOpenSettings, onOpenLogs }) {
+export function renderTopBar({ theme, hasTurn = false, onToggleTheme, onOpenSettings, onOpenLogs }) {
   return el('header', { className: 'top-bar' },
     el('div', { className: 'brand' },
       el('span', { className: 'brand-mark' }, svgIcon('shield', 18)),
@@ -34,9 +35,9 @@ export function renderTopBar({ theme, onToggleTheme, onOpenSettings, onOpenLogs 
       }, svgIcon('terminal', 20)),
       el('button', {
         type: 'button',
-        className: 'btn-icon',
-        'aria-label': 'Configuración de red y TURN',
-        title: 'Configuración de red y TURN',
+        className: `btn-icon ${hasTurn ? 'active' : ''}`.trim(),
+        'aria-label': hasTurn ? 'Configuración de red y TURN (TURN activo)' : 'Configuración de red y TURN',
+        title: hasTurn ? 'Configuración de red y TURN (TURN activo)' : 'Configuración de red y TURN',
         onClick: onOpenSettings,
       }, svgIcon('settings', 20)),
       el('button', {
@@ -58,6 +59,7 @@ export function renderLandingView({
   onJoinSubmit,
   onScanQr,
   onOpenOffline,
+  onClipboardDenied,
   errorMessage,
   isBusy,
 }) {
@@ -90,6 +92,7 @@ export function renderLandingView({
       onJoinSubmit(text.trim());
     } else {
       joinInput.focus();
+      onClipboardDenied?.();
     }
   };
 
@@ -203,6 +206,7 @@ export function renderWaitingView({
   stageIndex,
   stageDetail,
   timeoutHint,
+  localhostHint,
   errorMessage,
   onCancel,
   onCopyLink,
@@ -217,6 +221,7 @@ export function renderWaitingView({
     renderQrToCanvas(qrCanvas, inviteUrl, { size: 224 });
   }
 
+  const isHttpLink = typeof inviteUrl === 'string' && /^https?:\/\//i.test(inviteUrl);
   const canNativeShare = typeof navigator.share === 'function';
 
   const stepper = el('ol', {
@@ -248,10 +253,28 @@ export function renderWaitingView({
         ),
       ),
 
+      localhostHint
+        ? el('div', { className: 'alert-banner warn', role: 'status' },
+            svgIcon('alert', 18),
+            el('span', { text: localhostHint }),
+          )
+        : null,
+
       errorMessage
         ? el('div', { className: 'alert-banner error', role: 'alert' },
             svgIcon('alert', 18),
-            el('span', { text: errorMessage }),
+            el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              el('span', { text: errorMessage }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-secondary',
+                style: { alignSelf: 'flex-start' },
+                onClick: onOpenSettings,
+              },
+                svgIcon('settings', 16),
+                el('span', { text: 'Configurar TURN / Red' }),
+              ),
+            ),
           )
         : null,
 
@@ -270,10 +293,22 @@ export function renderWaitingView({
                     el('span', { className: 'room-code-value', text: roomCode }),
                   )
                 : null,
+              !isHttpLink
+                ? el('input', {
+                    type: 'text',
+                    className: 'mono-input',
+                    readonly: true,
+                    value: inviteUrl,
+                    'aria-label': 'Código de invitación de sala',
+                    onClick: (e) => e.target.select(),
+                  })
+                : null,
               el('p', {
                 className: 'form-hint',
                 style: { textAlign: 'center', margin: '0' },
-                text: 'Escanea el QR o comparte el enlace seguro. La clave viaja solo en el fragmento (#) y nunca toca ningún servidor.',
+                text: isHttpLink
+                  ? 'Escanea el QR o comparte el enlace seguro. La clave viaja solo en el fragmento (#) y nunca toca ningún servidor.'
+                  : 'Modo archivo local (pawn.html): copia este código (#r=...&k=...) y pégalo en «Unirse a Sala» dentro del pawn.html del otro dispositivo.',
               }),
             )
           : el('p', {
@@ -291,7 +326,7 @@ export function renderWaitingView({
                     onClick: onShareLink,
                   },
                     svgIcon('share', 17),
-                    el('span', { text: 'Compartir enlace' }),
+                    el('span', { text: isHttpLink ? 'Compartir enlace' : 'Compartir código' }),
                   )
                 : null,
               el('button', {
@@ -300,7 +335,7 @@ export function renderWaitingView({
                 onClick: onCopyLink,
               },
                 svgIcon('copy', 17),
-                el('span', { text: 'Copiar enlace' }),
+                el('span', { text: isHttpLink ? 'Copiar enlace' : 'Copiar código' }),
               ),
             )
           : null,
@@ -354,6 +389,7 @@ export function renderOfflineView({
   onCompleteAnswer,
   onScanForTarget,
   onCopyToken,
+  onClipboardDenied,
   onBack,
 }) {
   const remoteInput = el('textarea', {
@@ -383,6 +419,7 @@ export function renderOfflineView({
       remoteInput.value = txt.trim();
     } else {
       remoteInput.focus();
+      onClipboardDenied?.();
     }
   };
 
@@ -588,7 +625,9 @@ export function buildInspectorContent({
     ? 'P2P Directo'
     : routeInfo?.route === 'relay'
       ? 'TURN Relay'
-      : 'Detectando...';
+      : routeInfo?.route === 'nostr-relay'
+        ? 'Relay Efímero (E2EE)'
+        : 'Detectando...';
 
   const rttLabel = typeof routeInfo?.rttMs === 'number' && Number.isFinite(routeInfo.rttMs)
     ? `${Math.round(routeInfo.rttMs)} ms`
@@ -1093,6 +1132,8 @@ function createDialogShell(title, iconName, { sheetMobile = true, onClose } = {}
 export function openSettingsDialog({ config, defaultRelays, onSave }) {
   const { body, close } = createDialogShell('Configuración de Red y TURN', 'settings');
 
+  let authMode = config.turnAuthMode === 'secret' ? 'secret' : 'static';
+
   const turnUrlInput = el('input', {
     type: 'text',
     id: 'cfg-turn-url',
@@ -1115,13 +1156,89 @@ export function openSettingsDialog({ config, defaultRelays, onSave }) {
     autocapitalize: 'off',
   });
 
-  const turnPassInput = el('input', {
-    type: 'password',
+  const createSecretField = ({ id, placeholder, value }) => {
+    const input = el('input', {
+      type: 'password',
+      id,
+      placeholder,
+      value: value || '',
+      autocomplete: 'off',
+      style: { flex: '1' },
+    });
+    let revealed = false;
+    const toggleBtn = el('button', {
+      type: 'button',
+      className: 'btn-icon',
+      'aria-label': 'Mostrar contraseña',
+      title: 'Mostrar/ocultar',
+      onClick: () => {
+        revealed = !revealed;
+        input.type = revealed ? 'text' : 'password';
+        toggleBtn.setAttribute('aria-label', revealed ? 'Ocultar contraseña' : 'Mostrar contraseña');
+        clearNode(toggleBtn);
+        toggleBtn.appendChild(svgIcon(revealed ? 'eyeOff' : 'eye', 18));
+      },
+    }, svgIcon('eye', 18));
+    const wrap = el('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, input, toggleBtn);
+    return { input, wrap };
+  };
+
+  const passField = createSecretField({
     id: 'cfg-turn-pass',
     placeholder: 'Contraseña / credencial TURN',
     value: config.turnPass || '',
-    autocomplete: 'off',
   });
+  const turnPassInput = passField.input;
+
+  const secretField = createSecretField({
+    id: 'cfg-turn-secret',
+    placeholder: 'static-auth-secret de coturn',
+    value: config.turnSecret || '',
+  });
+  const turnSecretInput = secretField.input;
+
+  const staticFieldsWrap = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+    el('div', { className: 'form-field' },
+      el('label', { className: 'form-label', for: 'cfg-turn-user', text: 'Usuario TURN' }),
+      turnUserInput,
+    ),
+    el('div', { className: 'form-field' },
+      el('label', { className: 'form-label', for: 'cfg-turn-pass', text: 'Credencial TURN' }),
+      passField.wrap,
+    ),
+  );
+
+  const secretFieldsWrap = el('div', { className: 'form-field' },
+    el('label', { className: 'form-label', for: 'cfg-turn-secret', text: 'Auth Secret (coturn use-auth-secret)' }),
+    secretField.wrap,
+    el('span', { className: 'form-hint', text: 'Genera credenciales HMAC-SHA1 temporales (1 h) en tu dispositivo. Nunca se comparte el secreto con el invitado.' }),
+  );
+
+  const tabStatic = el('button', {
+    type: 'button',
+    role: 'tab',
+    className: 'seg-tab',
+    text: 'Usuario y contraseña',
+  });
+  const tabSecret = el('button', {
+    type: 'button',
+    role: 'tab',
+    className: 'seg-tab',
+    text: 'Auth Secret (coturn)',
+  });
+
+  const syncAuthMode = () => {
+    const isSecret = authMode === 'secret';
+    tabStatic.classList.toggle('active', !isSecret);
+    tabSecret.classList.toggle('active', isSecret);
+    tabStatic.setAttribute('aria-selected', String(!isSecret));
+    tabSecret.setAttribute('aria-selected', String(isSecret));
+    staticFieldsWrap.hidden = isSecret;
+    secretFieldsWrap.hidden = !isSecret;
+  };
+  tabStatic.addEventListener('click', () => { authMode = 'static'; syncAuthMode(); });
+  tabSecret.addEventListener('click', () => { authMode = 'secret'; syncAuthMode(); });
+  syncAuthMode();
 
   const forceRelayCheck = el('input', {
     type: 'checkbox',
@@ -1133,6 +1250,18 @@ export function openSettingsDialog({ config, defaultRelays, onSave }) {
     type: 'checkbox',
     id: 'cfg-share-turn',
     checked: Boolean(config.shareTurnWithPeer),
+  });
+
+  const allowFallbackCheck = el('input', {
+    type: 'checkbox',
+    id: 'cfg-allow-fallback',
+    checked: config.allowRelayFallback !== false,
+  });
+
+  const preferFallbackCheck = el('input', {
+    type: 'checkbox',
+    id: 'cfg-prefer-fallback',
+    checked: Boolean(config.preferRelayFallback),
   });
 
   const relaysInput = el('textarea', {
@@ -1148,60 +1277,143 @@ export function openSettingsDialog({ config, defaultRelays, onSave }) {
   const errText = el('span');
   errBox.append(svgIcon('alert', 18), errText);
 
+  const testResultBox = el('div', { className: 'alert-banner info', role: 'status', hidden: true });
+  testResultBox.append(svgIcon('info', 18), el('span'));
+
+  const testTurnBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary btn-block',
+  }, svgIcon('wifi', 16), el('span', { text: 'Probar servidor TURN' }));
+
+  const showTestResult = (variant, iconName, text) => {
+    testResultBox.className = `alert-banner ${variant}`;
+    clearNode(testResultBox);
+    testResultBox.append(svgIcon(iconName, 18), el('span', { text }));
+    testResultBox.hidden = false;
+  };
+
+  testTurnBtn.addEventListener('click', async () => {
+    errBox.hidden = true;
+    const turnUrl = turnUrlInput.value.trim();
+    const turnUser = turnUserInput.value.trim();
+    const turnPass = turnPassInput.value;
+    const turnSecret = turnSecretInput.value;
+
+    testTurnBtn.disabled = true;
+    clearNode(testTurnBtn);
+    testTurnBtn.append(svgIcon('refresh', 16), el('span', { text: 'Probando TURN...' }));
+    showTestResult('info', 'info', 'Comprobando alcance y credenciales del servidor TURN...');
+
+    try {
+      const res = await testTurnServer({
+        turnUrl,
+        turnAuthMode: authMode,
+        turnUser,
+        turnPass,
+        turnSecret,
+      });
+      if (res.ok) {
+        const protos = Array.isArray(res.protocols) && res.protocols.length > 0
+          ? ` (${res.protocols.join('/').toUpperCase()})`
+          : '';
+        showTestResult(
+          'success',
+          'check',
+          `TURN operativo — relay recibido en ${res.latencyMs} ms${protos}.`,
+        );
+      } else {
+        showTestResult('error', 'alert', res.message || 'No se pudo conectar al servidor TURN.');
+      }
+    } catch (err) {
+      showTestResult('error', 'alert', err?.message || 'Error al probar el servidor TURN.');
+    } finally {
+      testTurnBtn.disabled = false;
+      clearNode(testTurnBtn);
+      testTurnBtn.append(svgIcon('wifi', 16), el('span', { text: 'Probar servidor TURN' }));
+    }
+  });
+
   const form = el('form', {
     style: { display: 'flex', flexDirection: 'column', gap: '16px' },
-    onSubmit: (e) => {
+    onSubmit: async (e) => {
       e.preventDefault();
+      errBox.hidden = true;
       const turnUrl = turnUrlInput.value.trim();
+      const turnUser = turnUserInput.value.trim();
+      const turnPass = turnPassInput.value;
+      const turnSecret = turnSecretInput.value;
       const forceRelay = forceRelayCheck.checked;
-      if (forceRelay && !turnUrl) {
-        errText.textContent = 'Para forzar TURN Relay debes indicar una URL TURN válida (nunca se hace fallback silencioso a P2P).';
-        errBox.hidden = false;
-        turnUrlInput.focus();
-        return;
-      }
 
       const relays = relaysInput.value
         .split('\n')
         .map((s) => s.trim())
         .filter((s) => s.startsWith('wss://'));
 
-      onSave({
+      const candidate = {
         turnUrl,
-        turnUser: turnUserInput.value.trim(),
-        turnPass: turnPassInput.value,
+        turnAuthMode: authMode,
+        turnUser,
+        turnPass,
+        turnSecret,
         forceRelay,
         shareTurnWithPeer: shareTurnCheck.checked,
+        allowRelayFallback: allowFallbackCheck.checked,
+        preferRelayFallback: preferFallbackCheck.checked,
         relays: relays.length > 0 ? relays : [...defaultRelays],
-      });
+      };
+
+      try {
+        await resolveIceConfig(candidate);
+      } catch (err) {
+        errText.textContent = err?.message || 'Configuración TURN inválida.';
+        errBox.hidden = false;
+        turnUrlInput.focus();
+        return;
+      }
+
+      onSave(candidate);
       close();
     },
   },
     errBox,
-    el('div', { className: 'form-field' },
-      el('label', { className: 'form-label', for: 'cfg-turn-url', text: 'Servidor TURN (opcional, recomendado en 4G/5G)' }),
-      turnUrlInput,
-      el('span', { className: 'form-hint', text: 'Se generan rutas UDP, TCP y TLS:443 automáticamente para atravesar redes estrictas.' }),
-    ),
-    el('div', { className: 'form-field' },
-      el('label', { className: 'form-label', for: 'cfg-turn-user', text: 'Usuario TURN' }),
-      turnUserInput,
-    ),
-    el('div', { className: 'form-field' },
-      el('label', { className: 'form-label', for: 'cfg-turn-pass', text: 'Credencial TURN' }),
-      turnPassInput,
+    el('label', { className: 'toggle-row' },
+      el('div', null,
+        el('div', { className: 'form-label', text: 'Respaldo automático VPN / 4G / 5G' }),
+        el('div', { className: 'form-hint', text: 'Si P2P/TURN falla (ej. VPN o NAT simétrico), conecta por Relay Efímero E2EE (WSS 443, doble cifrado, cero almacenamiento).' }),
+      ),
+      allowFallbackCheck,
     ),
     el('label', { className: 'toggle-row' },
       el('div', null,
+        el('div', { className: 'form-label', text: 'Usar Relay Efímero directo (modo VPN estricto)' }),
+        el('div', { className: 'form-hint', text: 'Omite el intento P2P y conecta al instante por WSS 443 con Double Ratchet.' }),
+      ),
+      preferFallbackCheck,
+    ),
+    el('div', { className: 'form-field' },
+      el('label', { className: 'form-label', for: 'cfg-turn-url', text: 'Servidor TURN propio (opcional)' }),
+      turnUrlInput,
+      el('span', { className: 'form-hint', text: 'Formatos: turn:servidor:3478 o turns:servidor:443 (sin usuario:pass@ en la URL).' }),
+    ),
+    el('div', { className: 'segmented-tabs', role: 'tablist', 'aria-label': 'Modo de autenticación TURN' },
+      tabStatic,
+      tabSecret,
+    ),
+    staticFieldsWrap,
+    secretFieldsWrap,
+    testTurnBtn,
+    testResultBox,
+    el('label', { className: 'toggle-row' },
+      el('div', null,
         el('div', { className: 'form-label', text: 'Forzar TURN Relay (ocultar IP al par)' }),
-        el('div', { className: 'form-hint', text: 'Omite todos los servidores STUN y exige TURN válido.' }),
+        el('div', { className: 'form-hint', text: 'Omite STUN y desactiva el respaldo automático; exige TURN válido.' }),
       ),
       forceRelayCheck,
     ),
     el('label', { className: 'toggle-row' },
       el('div', null,
         el('div', { className: 'form-label', text: 'Compartir TURN cifrado con el invitado' }),
-        el('div', { className: 'form-hint', text: 'El invitado móvil usará tu TURN sin configurarlo manualmente.' }),
+        el('div', { className: 'form-hint', text: 'El invitado móvil usará credenciales temporales derivadas sin configurar nada.' }),
       ),
       shareTurnCheck,
     ),

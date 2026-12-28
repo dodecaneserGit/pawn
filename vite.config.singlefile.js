@@ -14,6 +14,23 @@ function singlefileCspAndCopy() {
 
       let html = readFileSync(indexPath, 'utf8');
 
+      // Remove external PWA manifest link (single-file pawn.html has no sibling files)
+      html = html.replace(/\s*<link\s+rel="manifest"[^>]*>\s*/gi, '\n');
+
+      // Inline public/icon.svg as a base64 data URI favicon
+      const iconPath = resolve(process.cwd(), 'public', 'icon.svg');
+      const iconB64 = readFileSync(iconPath).toString('base64');
+      html = html.replace(
+        /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="\.\/icon\.svg"\s*\/?>/i,
+        `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${iconB64}">`,
+      );
+
+      // Strip redundant crossorigin attribute from inlined module script tags
+      html = html.replace(/<script\b([^>]*?)\s+crossorigin(?:="[^"]*")?([^>]*)>/gi, '<script$1$2>');
+
+      // Remove manifest-src 'self'; from single-file CSP (manifest link removed above)
+      html = html.replace(/\s*manifest-src\s+'self';/gi, '');
+
       // Compute exact SHA-256 CSP hashes for all inlined <script> blocks
       const scriptHashes = [];
       const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;

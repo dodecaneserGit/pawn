@@ -11,6 +11,7 @@ import {
   PawnSession,
   parseInviteHash,
   DEFAULT_NOSTR_RELAYS,
+  buildTurnUrls,
 } from './net/index.js';
 
 import { el, clearNode, copyText, formatTime } from './ui/dom.js';
@@ -62,10 +63,14 @@ const state = {
   // Network config (in-memory only)
   netConfig: {
     turnUrl: '',
+    turnAuthMode: 'static',
     turnUser: '',
     turnPass: '',
+    turnSecret: '',
     forceRelay: false,
     shareTurnWithPeer: true,
+    allowRelayFallback: true,
+    preferRelayFallback: false,
     relays: [...DEFAULT_NOSTR_RELAYS],
   },
 
@@ -178,21 +183,21 @@ function createFreshSession() {
   }
 
   const s = new PawnSession();
-  try {
-    s.setNetworkConfig(state.netConfig);
-  } catch (err) {
-    pushLog('warn', err?.message || 'Configuración de red pendiente');
-  }
+  // Propagate configuration errors (e.g. invalid TURN URL or missing credentials) instead of silently dropping TURN
+  s.setNetworkConfig(state.netConfig);
 
   s.on('log', ({ ts, level, message }) => {
     pushLog(level, message, ts);
   });
 
-  s.on('error', ({ message }) => {
+  s.on('error', ({ code, message }) => {
+    if (code === 'ICE_FAILED' || code === 'TURN_AUTH_ERROR') {
+      clearConnectTimeout();
+    }
     const msg = message || 'Error de conexión';
     state.errorMessage = msg;
     state.busy = false;
-    showToast(msg, 'error', 3600);
+    showToast(msg, 'error', 4200);
     if (state.screen !== 'chat') {
       render();
     }
@@ -415,6 +420,7 @@ function handleBurnSession() {
       state.netConfig.turnUrl = '';
       state.netConfig.turnUser = '';
       state.netConfig.turnPass = '';
+      state.netConfig.turnSecret = '';
       state.logs = [];
       handleCancelToLanding();
       showToast('Sesión quemada y claves eliminadas de memoria.', 'success');
@@ -601,7 +607,12 @@ function enterChatScreen() {
 
   chatView.setSecurityState(state.verified);
   refreshInspector();
-  chatView.appendSystemMessage('Canal cifrado con Double Ratchet activo. Verifica los 6 símbolos SAS en la píldora de seguridad.');
+  const isFallback = state.routeInfo?.route === 'nostr-relay';
+  chatView.appendSystemMessage(
+    isFallback
+      ? 'Canal cifrado con Double Ratchet activo vía Relay Efímero E2EE (WSS 443 — compatible con VPN y 4G/5G). Verifica los 6 símbolos SAS en la píldora de seguridad.'
+      : 'Canal cifrado con Double Ratchet activo. Verifica los 6 símbolos SAS en la píldora de seguridad.',
+  );
 }
 
 // ============================================================
@@ -622,7 +633,16 @@ function openSettings() {
           return;
         }
       }
-      showToast('Configuración de red guardada en memoria.', 'success');
+      if (state.screen === 'waiting') {
+        showToast(
+          'Configuración guardada. Cancela y vuelve a crear o unirte a la sala para aplicar los cambios.',
+          'info',
+          4200,
+        );
+      } else {
+        showToast('Configuración de red guardada en memoria.', 'success');
+      }
+      render();
     },
   });
 }
@@ -630,10 +650,12 @@ function openSettings() {
 function render() {
   if (state.screen === 'chat') return;
 
+  const hasTurn = buildTurnUrls(state.netConfig.turnUrl).length > 0;
   appRoot.classList.remove('in-chat');
   const shell = el('div', { className: 'page-shell' },
     renderTopBar({
       theme: state.theme,
+      hasTurn,
       onToggleTheme: toggleTheme,
       onOpenSettings: openSettings,
       onOpenLogs: () => openDiagnosticsDialog({
@@ -650,6 +672,11 @@ function render() {
         isBusy: state.busy,
         onCreateRoom: handleCreateRoom,
         onJoinSubmit: handleJoinRawInput,
+        onClipboardDenied: () => showToast(
+          'El navegador bloqueó el portapapeles automático. Pega el código manualmente en el campo.',
+          'info',
+          3400,
+        ),
         onScanQr: () => openQrScannerDialog({
           title: 'Escanear QR de Sala',
           onDetect: (decoded) => {
@@ -668,6 +695,11 @@ function render() {
       }),
     );
   } else if (state.screen === 'waiting') {
+    const isLocalhost = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+    const localhostHint = state.waitingRole === 'host' && isLocalhost
+      ? 'Estás abriendo PAWN en localhost. Un móvil no podrá abrir este enlace QR; usa la versión desplegada en HTTPS (ej. GitHub Pages o Cloudflare Pages).'
+      : '';
+
     shell.appendChild(
       renderWaitingView({
         role: state.waitingRole,
@@ -676,20 +708,35 @@ function render() {
         stageIndex: state.stageIndex,
         stageDetail: state.stageDetail,
         timeoutHint: state.timeoutHint,
+        localhostHint,
         errorMessage: state.errorMessage,
         onCancel: handleCancelToLanding,
         onCopyLink: async () => {
+          const isHttpLink = /^https?:\/\//i.test(state.inviteUrl);
           const ok = await copyText(state.inviteUrl);
-          showToast(ok ? 'Enlace seguro copiado.' : 'No se pudo copiar el enlace.', ok ? 'success' : 'error');
+          showToast(
+            ok
+              ? (isHttpLink ? 'Enlace seguro copiado.' : 'Código de sala copiado.')
+              : (isHttpLink ? 'No se pudo copiar el enlace.' : 'No se pudo copiar el código.'),
+            ok ? 'success' : 'error',
+          );
         },
         onShareLink: async () => {
           if (typeof navigator.share === 'function' && state.inviteUrl) {
+            const isHttpLink = /^https?:\/\//i.test(state.inviteUrl);
             try {
-              await navigator.share({
-                title: 'PAWN — Sala Privada Cifrada',
-                text: `Únete a mi sala privada en PAWN${state.roomCode ? ` (${state.roomCode})` : ''}:`,
-                url: state.inviteUrl,
-              });
+              if (isHttpLink) {
+                await navigator.share({
+                  title: 'PAWN — Sala Privada Cifrada',
+                  text: `Únete a mi sala privada en PAWN${state.roomCode ? ` (${state.roomCode})` : ''}:`,
+                  url: state.inviteUrl,
+                });
+              } else {
+                await navigator.share({
+                  title: 'PAWN — Código de Sala Privada',
+                  text: state.inviteUrl,
+                });
+              }
             } catch {
               // User cancelled native share sheet
             }
@@ -707,6 +754,11 @@ function render() {
         statusText: state.offlineStatus,
         errorMessage: state.errorMessage,
         isBusy: state.busy,
+        onClipboardDenied: () => showToast(
+          'El navegador bloqueó el portapapeles automático. Pega el código manualmente en el campo.',
+          'info',
+          3400,
+        ),
         onSelectMode: (mode) => {
           if (state.offlineMode === mode) return;
           if (session) {
@@ -758,8 +810,9 @@ function bootstrap() {
   setupViewportSync();
   registerServiceWorker();
 
-  // Ensure teardown on pagehide
-  window.addEventListener('pagehide', () => {
+  // Ensure teardown on pagehide (skip when mobile browser enters bfcache)
+  window.addEventListener('pagehide', (event) => {
+    if (event?.persisted) return;
     clearConnectTimeout();
     if (chatView) {
       chatView.destroy();
@@ -770,6 +823,14 @@ function bootstrap() {
       session = null;
     }
   });
+
+  // Warn clearly if Web Crypto API is disabled (e.g. Android content:// or http://192.168.x.x)
+  if (!globalThis.crypto || !globalThis.crypto.subtle) {
+    state.errorMessage =
+      'Web Crypto está desactivado en este contexto. Si abriste pawn.html en Android desde Descargas o WhatsApp (content://), Chrome bloquea el cifrado: ábrelo desde Firefox Android, mediante ruta file://, o por HTTPS. Si usas una IP local (http://192.168.x.x), requiere HTTPS.';
+    render();
+    return;
+  }
 
   // URL Fragment Hygiene: parse invite hash and immediately strip from address bar
   const rawHash = window.location.hash;

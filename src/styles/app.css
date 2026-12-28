@@ -6,6 +6,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -168,6 +172,12 @@ button {
 .btn-icon.danger:hover:not(:disabled) {
   background-color: var(--danger-soft);
   color: var(--danger);
+}
+
+.btn-icon.active {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
 }
 
 .btn-block {
@@ -552,6 +562,12 @@ input.mono-input {
 .alert-banner.info {
   background-color: var(--info-soft);
   border: 1px solid rgba(56, 189, 248, 0.3);
+  color: var(--text-primary);
+}
+
+.alert-banner.success {
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
   color: var(--text-primary);
 }
 

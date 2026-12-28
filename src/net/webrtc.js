@@ -71,6 +71,7 @@ export class WebRTCTransport {
    * @param {(state: string) => void} [options.onStateChange]
    * @param {(stats: { route: string, localType: string, remoteType: string, rttMs: number | null }) => void} [options.onRoute]
    * @param {() => void} [options.onNeedOutOfBandRestart]
+   * @param {(err: { errorCode: number, errorText: string, url: string, isTurn: boolean }) => void} [options.onIceError]
    * @param {(level: 'info' | 'warn' | 'error', message: string) => void} [options.onLog]
    */
   constructor(options) {
@@ -85,6 +86,7 @@ export class WebRTCTransport {
       onStateChange = () => {},
       onRoute = () => {},
       onNeedOutOfBandRestart = () => {},
+      onIceError = () => {},
       onLog = () => {},
     } = options || {};
 
@@ -104,6 +106,7 @@ export class WebRTCTransport {
     this._onStateChange = onStateChange;
     this._onRoute = onRoute;
     this._onNeedOutOfBandRestart = onNeedOutOfBandRestart;
+    this._onIceError = onIceError;
     this._onLog = (level, msg) => onLog(level, redactLog(msg));
 
     this.pc = new PeerConnectionImpl(iceConfig);
@@ -117,8 +120,15 @@ export class WebRTCTransport {
     this._isSettingRemoteAnswerPending = false;
     this._pendingCandidates = [];
 
-    // Heartbeat & liveness state
+    // Trickle ICE batching & hold state
+    this._localIceBuffer = [];
+    this._localIceTimer = null;
+    this._releaseSafetyTimer = null;
+    this._holdingIce = false;
+
+    // Heartbeat, disconnect debounce & liveness state
     this._heartbeatTimer = null;
+    this._disconnectTimer = null;
     this._lastPeerActivity = 0;
     this._restartingIce = false;
     this._rateLimiter = new TokenBucket();
@@ -145,8 +155,30 @@ export class WebRTCTransport {
           typeof event.candidate.toJSON === 'function'
             ? event.candidate.toJSON()
             : event.candidate;
-        this._emitSignal({ type: 'ice', candidate: init });
+        this._localIceBuffer.push(init);
+        if (!this._holdingIce) {
+          this._scheduleIceFlush(180);
+        }
+      } else if (!this._holdingIce) {
+        this._flushLocalIce();
       }
+    };
+
+    this.pc.onicecandidateerror = (event) => {
+      if (this.closed) return;
+      const errorCode = Number(event?.errorCode || 0);
+      const rawText = typeof event?.errorText === 'string' ? event.errorText : '';
+      const rawUrl = typeof event?.url === 'string' ? event.url : '';
+      const isTurn = /^turns?:/i.test(rawUrl);
+      const safeText = redactLog(rawText);
+      const safeUrl = redactLog(rawUrl);
+
+      const level = errorCode === 401 ? 'error' : !isTurn && errorCode === 701 ? 'info' : 'warn';
+      this._onLog(
+        level,
+        `ICE error ${errorCode || '?'}${safeUrl ? ` (${safeUrl})` : ''}${safeText ? `: ${safeText}` : ''}`,
+      );
+      this._onIceError({ errorCode, errorText: safeText, url: safeUrl, isTurn });
     };
 
     this.pc.onnegotiationneeded = async () => {
@@ -175,8 +207,14 @@ export class WebRTCTransport {
       const state = this.pc.iceConnectionState;
       this._onLog('info', `ICE state: ${state}`);
       if (state === 'failed') {
-        this.restartIce().catch(() => {});
+        this._clearDisconnectTimer();
+        if (this.hasOpenedOnce && this.trickle) {
+          this.restartIce().catch(() => {});
+        } else if (!this.hasOpenedOnce) {
+          this._onStateChange('initial-failed');
+        }
       } else if (state === 'connected' || state === 'completed') {
+        this._clearDisconnectTimer();
         this._restartingIce = false;
         this._refreshRouteStats();
       }
@@ -189,14 +227,102 @@ export class WebRTCTransport {
       this._onStateChange(state);
 
       if (state === 'connected') {
+        this._clearDisconnectTimer();
         this._restartingIce = false;
         this._lastPeerActivity = Date.now();
         this._refreshRouteStats();
-      } else if (state === 'failed' || state === 'disconnected') {
-        // Trigger recovery even if we were backgrounded; visibilitychange also checks on resume
-        this.restartIce().catch(() => {});
+      } else if (state === 'failed') {
+        this._clearDisconnectTimer();
+        if (this.hasOpenedOnce && this.trickle) {
+          this.restartIce().catch(() => {});
+        } else if (!this.hasOpenedOnce) {
+          this._onStateChange('initial-failed');
+        }
+      } else if (state === 'disconnected') {
+        if (this.hasOpenedOnce && this.trickle) {
+          this._scheduleDisconnectRestart();
+        }
       }
     };
+  }
+
+  _clearDisconnectTimer() {
+    if (this._disconnectTimer !== null) {
+      clearTimeout(this._disconnectTimer);
+      this._disconnectTimer = null;
+    }
+  }
+
+  _scheduleDisconnectRestart() {
+    if (this._disconnectTimer !== null || this.closed) return;
+    this._disconnectTimer = setTimeout(() => {
+      this._disconnectTimer = null;
+      if (this.closed) return;
+      const pcState = this.pc?.connectionState;
+      const iceState = this.pc?.iceConnectionState;
+      if (
+        pcState === 'disconnected' ||
+        pcState === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'failed'
+      ) {
+        this.restartIce().catch(() => {});
+      }
+    }, 3000);
+  }
+
+  _scheduleIceFlush(delayMs = 180) {
+    if (this._localIceTimer !== null || this.closed) return;
+    this._localIceTimer = setTimeout(() => {
+      this._localIceTimer = null;
+      this._flushLocalIce();
+    }, delayMs);
+  }
+
+  _summarizeCandidates(candidates) {
+    let host = 0;
+    let srflx = 0;
+    let prflx = 0;
+    let relay = 0;
+    for (const cand of candidates || []) {
+      if (!cand) continue;
+      const t = typeof cand.type === 'string' ? cand.type.toLowerCase() : '';
+      let kind = t;
+      if (!kind && typeof cand.candidate === 'string') {
+        const m = cand.candidate.match(/\btyp\s+(host|srflx|prflx|relay)\b/i);
+        if (m) kind = m[1].toLowerCase();
+      }
+      if (kind === 'host') host++;
+      else if (kind === 'srflx') srflx++;
+      else if (kind === 'prflx') prflx++;
+      else if (kind === 'relay') relay++;
+    }
+    const parts = [`${host} host`, `${srflx} srflx`, `${relay} relay`];
+    if (prflx > 0) parts.push(`${prflx} prflx`);
+    return parts.join(', ');
+  }
+
+  _flushLocalIce() {
+    if (this._localIceTimer !== null) {
+      clearTimeout(this._localIceTimer);
+      this._localIceTimer = null;
+    }
+    if (this.closed || this._localIceBuffer.length === 0) return;
+    const batch = this._localIceBuffer.splice(0, this._localIceBuffer.length);
+    this._onLog('info', `ICE locales enviados: ${this._summarizeCandidates(batch)}`);
+    this._emitSignal({ type: 'ice-batch', candidates: batch });
+  }
+
+  /**
+   * Release any buffered local ICE candidates collected while offer/answer was being sent.
+   */
+  releaseLocalIce() {
+    if (this._releaseSafetyTimer !== null) {
+      clearTimeout(this._releaseSafetyTimer);
+      this._releaseSafetyTimer = null;
+    }
+    this._holdingIce = false;
+    this._flushLocalIce();
   }
 
   _bindVisibilityListener() {
@@ -222,8 +348,10 @@ export class WebRTCTransport {
         !dcOpen ||
         stale
       ) {
-        this._onLog('warn', 'App reactivada con transporte degradado; iniciando ICE restart');
-        this.restartIce().catch(() => {});
+        if (this.trickle) {
+          this._onLog('warn', 'App reactivada con transporte degradado; iniciando ICE restart');
+          this.restartIce().catch(() => {});
+        }
       } else {
         // Actively verify liveness on wake
         this._sendControl({ t: 'PING', ts: Date.now() });
@@ -246,17 +374,25 @@ export class WebRTCTransport {
     }
 
     this.dc = dc;
-    this.dc.onopen = () => {
-      if (this.closed) return;
+    let opened = false;
+    const handleOpen = () => {
+      if (this.closed || this.dc !== dc || opened) return;
+      opened = true;
       const reconnected = this.hasOpenedOnce;
       this.hasOpenedOnce = true;
       this._restartingIce = false;
+      this._clearDisconnectTimer();
       this._lastPeerActivity = Date.now();
       this._startHeartbeat();
       this._onLog('info', reconnected ? 'DataChannel reconectado' : 'DataChannel abierto');
       this._onOpen({ reconnected });
       this._refreshRouteStats();
     };
+
+    this.dc.onopen = handleOpen;
+    if (this.dc.readyState === 'open') {
+      queueMicrotask(handleOpen);
+    }
 
     this.dc.onclose = () => {
       if (this.closed) return;
@@ -375,13 +511,30 @@ export class WebRTCTransport {
    */
   async createOffer() {
     this._makingOffer = true;
+    if (this.trickle) {
+      this._holdingIce = true;
+    }
     try {
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
       if (!this.trickle) {
         await this.gatherAllCandidates();
+      } else {
+        // Safety fallback in case a standalone caller doesn't invoke releaseLocalIce()
+        if (this._releaseSafetyTimer !== null) {
+          clearTimeout(this._releaseSafetyTimer);
+        }
+        this._releaseSafetyTimer = setTimeout(() => {
+          this._releaseSafetyTimer = null;
+          if (!this.closed && this._holdingIce) {
+            this.releaseLocalIce();
+          }
+        }, 150);
       }
       return this.pc.localDescription.sdp;
+    } catch (err) {
+      this._holdingIce = false;
+      throw err;
     } finally {
       this._makingOffer = false;
     }
@@ -413,28 +566,41 @@ export class WebRTCTransport {
   }
 
   /**
-   * Perfect Negotiation signal handler for offers, answers, and trickle ICE candidates.
-   * @param {{ type: string, sdp?: string, candidate?: RTCIceCandidateInit }} sig
+   * Perfect Negotiation signal handler for offers, answers, and trickle ICE candidates (single or batched).
+   * @param {{ type: string, sdp?: string, candidate?: RTCIceCandidateInit, candidates?: RTCIceCandidateInit[] }} sig
    */
   async handleSignal(sig) {
     if (this.closed || !sig || typeof sig !== 'object') return;
 
-    if (sig.type === 'ice' && sig.candidate) {
-      if (!this.pc.remoteDescription) {
-        this._pendingCandidates.push(sig.candidate);
-        return;
+    if ((sig.type === 'ice' && sig.candidate) || (sig.type === 'ice-batch' && Array.isArray(sig.candidates))) {
+      const list = (sig.type === 'ice-batch' ? sig.candidates : [sig.candidate]).filter(Boolean);
+      if (list.length > 0) {
+        this._onLog('info', `ICE remotos recibidos: ${this._summarizeCandidates(list)}`);
       }
-      try {
-        await this.pc.addIceCandidate(sig.candidate);
-      } catch (err) {
-        if (!this._ignoreOffer) {
-          this._onLog('warn', `Error añadiendo candidato ICE: ${err?.message || err}`);
+      for (const candidate of list) {
+        if (!this.pc.remoteDescription) {
+          if (this._pendingCandidates.length < 100) {
+            this._pendingCandidates.push(candidate);
+          }
+          continue;
+        }
+        try {
+          await this.pc.addIceCandidate(candidate);
+        } catch (err) {
+          if (!this._ignoreOffer) {
+            this._onLog('warn', `Error añadiendo candidato ICE: ${err?.message || err}`);
+          }
         }
       }
       return;
     }
 
     if (sig.type === 'offer' || sig.type === 'answer') {
+      if (sig.type === 'answer' && this.pc.signalingState !== 'have-local-offer') {
+        this._onLog('info', 'Respuesta SDP duplicada o fuera de estado ignorada');
+        return;
+      }
+
       const readyForOffer =
         !this._makingOffer &&
         (this.pc.signalingState === 'stable' || this._isSettingRemoteAnswerPending);
@@ -444,6 +610,14 @@ export class WebRTCTransport {
       if (this._ignoreOffer) {
         this._onLog('info', 'Colisión de oferta ignorada (peer impolite)');
         return;
+      }
+
+      if (sig.type === 'offer' && offerCollision && this.polite && this.pc.signalingState === 'have-local-offer') {
+        try {
+          await this.pc.setLocalDescription({ type: 'rollback' });
+        } catch {
+          // Ignore if browser prefers implicit rollback on setRemoteDescription
+        }
       }
 
       this._isSettingRemoteAnswerPending = sig.type === 'answer';
@@ -456,13 +630,23 @@ export class WebRTCTransport {
       await this._flushPendingCandidates();
 
       if (sig.type === 'offer') {
-        const answer = await this.pc.createAnswer();
-        await this.pc.setLocalDescription(answer);
-        if (this.pc.localDescription) {
-          this._emitSignal({
-            type: 'answer',
-            sdp: this.pc.localDescription.sdp,
-          });
+        const holdForAnswer = this.trickle;
+        if (holdForAnswer) {
+          this._holdingIce = true;
+        }
+        try {
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          if (this.pc.localDescription) {
+            this._emitSignal({
+              type: 'answer',
+              sdp: this.pc.localDescription.sdp,
+            });
+          }
+        } finally {
+          if (holdForAnswer) {
+            this.releaseLocalIce();
+          }
         }
       }
     }
@@ -536,6 +720,9 @@ export class WebRTCTransport {
    * can briefly reconnect to deliver the restart offer/answer.
    */
   async restartIce() {
+    if (!this.trickle) {
+      throw new Error('La reconexión automática no está disponible en modo offline.');
+    }
     if (this.closed || this._restartingIce) return;
     this._restartingIce = true;
     this._onStateChange('reconnecting');
@@ -548,6 +735,7 @@ export class WebRTCTransport {
 
     try {
       this._makingOffer = true;
+      this._holdingIce = true;
       if (typeof this.pc.restartIce === 'function') {
         this.pc.restartIce();
       }
@@ -559,7 +747,9 @@ export class WebRTCTransport {
           sdp: this.pc.localDescription.sdp,
         });
       }
+      this.releaseLocalIce();
     } catch (err) {
+      this._holdingIce = false;
       this._restartingIce = false;
       this._onLog('error', `ICE restart falló: ${err?.message || err}`);
       throw err;
@@ -680,6 +870,17 @@ export class WebRTCTransport {
     if (this.closed) return;
     this.closed = true;
     this._stopHeartbeat();
+    this._clearDisconnectTimer();
+
+    if (this._localIceTimer !== null) {
+      clearTimeout(this._localIceTimer);
+      this._localIceTimer = null;
+    }
+    if (this._releaseSafetyTimer !== null) {
+      clearTimeout(this._releaseSafetyTimer);
+      this._releaseSafetyTimer = null;
+    }
+    this._localIceBuffer.length = 0;
 
     if (this._onVisibilityChange && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this._onVisibilityChange);
@@ -703,6 +904,7 @@ export class WebRTCTransport {
       try {
         this.pc.ondatachannel = null;
         this.pc.onicecandidate = null;
+        this.pc.onicecandidateerror = null;
         this.pc.onnegotiationneeded = null;
         this.pc.oniceconnectionstatechange = null;
         this.pc.onconnectionstatechange = null;

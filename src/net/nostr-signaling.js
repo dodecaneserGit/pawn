@@ -24,10 +24,11 @@ import {
 import { redactLog } from './ice.js';
 
 export const DEFAULT_NOSTR_RELAYS = Object.freeze([
-  'wss://relay.damus.io',
   'wss://nos.lol',
   'wss://relay.primal.net',
   'wss://relay.snort.social',
+  'wss://nostr.bitcoiner.social',
+  'wss://offchain.pub',
 ]);
 
 export const NOSTR_EPHEMERAL_KIND = 25050;
@@ -252,30 +253,66 @@ export class NostrSignaling {
     return new Promise((resolve, reject) => {
       let settled = false;
       let failedCount = 0;
+      let graceTimer = null;
       const total = this.relays.length;
+      const targetRelays = Math.min(2, total);
+
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (graceTimer !== null) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        resolve();
+      };
+
+      const settleReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (graceTimer !== null) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        reject(err);
+      };
+
+      const getOpenCount = () => {
+        let count = 0;
+        for (const entry of this._sockets.values()) {
+          if (entry.open) count++;
+        }
+        return count;
+      };
 
       const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('No se pudo conectar a ningún relay Nostr (timeout).'));
+        if (getOpenCount() >= 1) {
+          settleResolve();
+        } else {
+          settleReject(new Error('No se pudo conectar a ningún relay Nostr (timeout).'));
         }
       }, RELAY_CONNECT_TIMEOUT_MS);
 
       const notifyStatus = () => {
-        let openCount = 0;
-        for (const entry of this._sockets.values()) {
-          if (entry.open) openCount++;
-        }
+        const openCount = getOpenCount();
         this._onRelayStatus({ connectedCount: openCount, totalCount: total });
+        return openCount;
+      };
+
+      const checkAllSettled = () => {
+        const openCount = getOpenCount();
+        if (openCount >= targetRelays || (openCount >= 1 && openCount + failedCount >= total)) {
+          settleResolve();
+        } else if (!settled && failedCount >= total) {
+          settleReject(new Error('Todos los relays Nostr fallaron al conectar.'));
+        }
       };
 
       const checkAllFailed = () => {
         failedCount++;
-        if (!settled && failedCount >= total) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error('Todos los relays Nostr fallaron al conectar.'));
-        }
+        checkAllSettled();
       };
 
       for (let i = 0; i < total; i++) {
@@ -326,11 +363,15 @@ export class NostrSignaling {
             }
           }
 
-          notifyStatus();
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve();
+          const openCount = notifyStatus();
+          if (openCount >= targetRelays || openCount + failedCount >= total) {
+            settleResolve();
+          } else if (!settled && graceTimer === null && total > 1) {
+            graceTimer = setTimeout(() => {
+              if (getOpenCount() >= 1) {
+                settleResolve();
+              }
+            }, 450);
           }
         };
 
@@ -361,7 +402,7 @@ export class NostrSignaling {
 
   /**
    * Encrypt, sign, and publish a signaling payload to all connected relays.
-   * @param {string} type - e.g. 'ready', 'offer', 'answer', 'ice', 'bye'
+   * @param {string} type - e.g. 'ready', 'offer', 'answer', 'ice', 'ice-batch', 'bye'
    * @param {object} payload
    * @returns {Promise<object>} The signed NIP-01 event
    */
@@ -411,8 +452,9 @@ export class NostrSignaling {
       }
     }
 
-    // Keep recent messages in short queue so slower relays receive them on open
-    if (sentCount === 0 || this._outboxQueue.length < 16) {
+    // For chat/handshake `dc` frames, only queue when no relay was open so reconnecting relays
+    // don't replay old messages. Control/signaling frames stay queued for slower relays.
+    if (type !== 'dc' || sentCount === 0) {
       this._outboxQueue.push(frame);
       if (this._outboxQueue.length > 32) {
         this._outboxQueue.shift();
@@ -420,6 +462,22 @@ export class NostrSignaling {
     }
 
     return event;
+  }
+
+  getOpenRelayCount() {
+    let count = 0;
+    for (const entry of this._sockets.values()) {
+      if (entry.open && entry.ws.readyState === 1) count++;
+    }
+    return count;
+  }
+
+  hasOpenRelay() {
+    return this.getOpenRelayCount() > 0;
+  }
+
+  setRelayStatusListener(fn) {
+    this._onRelayStatus = typeof fn === 'function' ? fn : () => {};
   }
 
   async _handleRawMessage(raw) {
@@ -431,7 +489,30 @@ export class NostrSignaling {
       return;
     }
 
-    if (!Array.isArray(msg) || msg[0] !== 'EVENT' || !msg[2]) return;
+    if (!Array.isArray(msg)) return;
+
+    const kind = msg[0];
+    if (kind === 'OK') {
+      if (msg[2] === false) {
+        const reason = typeof msg[3] === 'string' ? msg[3] : '';
+        this._onLog('warn', `Relay rechazó evento: ${reason || 'sin motivo'}`);
+      }
+      return;
+    }
+    if (kind === 'CLOSED') {
+      const reason = typeof msg[2] === 'string' ? msg[2] : '';
+      this._onLog('warn', `Suscripción cerrada por relay: ${reason || 'sin motivo'}`);
+      return;
+    }
+    if (kind === 'NOTICE') {
+      const notice = typeof msg[1] === 'string' ? msg[1] : '';
+      if (notice) {
+        this._onLog('info', `Aviso de relay: ${notice}`);
+      }
+      return;
+    }
+
+    if (kind !== 'EVENT' || !msg[2]) return;
     const event = msg[2];
 
     if (!event || typeof event.id !== 'string') return;

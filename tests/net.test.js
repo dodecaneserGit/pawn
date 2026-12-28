@@ -6,9 +6,13 @@ import {
   DEFAULT_STUN_SERVERS,
   buildTurnUrls,
   buildIceConfig,
+  generateTurnRestCredentials,
+  resolveIceConfig,
+  testTurnServer,
   redactLog,
   DEFAULT_NOSTR_RELAYS,
   NOSTR_EPHEMERAL_KIND,
+  FALLBACK_DTLS_TAG,
   createSignedNostrEvent,
   verifyNostrEvent,
   NostrSignaling,
@@ -733,3 +737,567 @@ describe('PawnSession end-to-end (Nostr 1-click + TURN propagation + DoubleRatch
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. Regression Tests: PC <-> Mobile & TURN Fixes
+// ---------------------------------------------------------------------------
+
+describe('TURN normalization, strict credentials & testTurnServer', () => {
+  it('normalizes turn:// and turns://, splits multiline/semicolon lists, avoids turns:<IP>:443, and still rejects @', () => {
+    expect(buildTurnUrls('turn://turn.example.com:3478')).toEqual([
+      'turn:turn.example.com:3478?transport=udp',
+      'turn:turn.example.com:3478?transport=tcp',
+      'turns:turn.example.com:443?transport=tcp',
+    ]);
+    expect(buildTurnUrls('turns://turn.example.com:5349')).toEqual([
+      'turns:turn.example.com:5349?transport=tcp',
+      'turns:turn.example.com:443?transport=tcp',
+    ]);
+    // Raw IPv4 / IPv6 hosts must NOT auto-append turns:<IP>:443
+    expect(buildTurnUrls('turn:203.0.113.10:3478')).toEqual([
+      'turn:203.0.113.10:3478?transport=udp',
+      'turn:203.0.113.10:3478?transport=tcp',
+    ]);
+    expect(buildTurnUrls('turns:203.0.113.10:5349')).toEqual([
+      'turns:203.0.113.10:5349?transport=tcp',
+    ]);
+    expect(buildTurnUrls('turn:[2001:db8::1]:3478')).toEqual([
+      'turn:[2001:db8::1]:3478?transport=udp',
+      'turn:[2001:db8::1]:3478?transport=tcp',
+    ]);
+    // Multiline and semicolon delimiters
+    expect(buildTurnUrls('turn:a.example.com:3478?transport=udp;\nturn:b.example.com:3478?transport=tcp')).toEqual([
+      'turn:a.example.com:3478?transport=udp',
+      'turn:b.example.com:3478?transport=tcp',
+    ]);
+    // Embedded credentials in URI remain rejected
+    expect(buildTurnUrls('turn:user:pass@host.com')).toEqual([]);
+  });
+
+  it('throws on malformed TURN URL even when forceRelay is false, and enforces username + credential', () => {
+    expect(() => buildIceConfig({ turnUrl: 'https://bad.example.com' })).toThrow(/no es válida/i);
+    expect(() => buildIceConfig({ turnUrl: 'turn:user:pass@host.com' })).toThrow(/usuario:contraseña/i);
+    expect(() => buildIceConfig({ turnUrl: 'turn:turn.example.com:3478' })).toThrow(/Usuario y Contraseña/i);
+    expect(() => buildIceConfig({ turnUrl: 'turn:turn.example.com:3478', turnUser: 'alice' })).toThrow(
+      /Usuario y Contraseña/i,
+    );
+    expect(() => buildIceConfig({ turnUrl: 'turn:turn.example.com:3478', turnPass: 'secret' })).toThrow(
+      /Usuario y Contraseña/i,
+    );
+    const okCfg = buildIceConfig({
+      turnUrl: 'turn:turn.example.com:3478',
+      turnUser: 'alice',
+      turnPass: 'secret',
+    });
+    expect(okCfg.iceServers).toHaveLength(2);
+    expect(okCfg.iceServers[1].username).toBe('alice');
+    expect(okCfg.iceServers[1].credential).toBe('secret');
+  });
+
+  it('testTurnServer resolves ok on relay candidate, reports 401 auth errors, and reports timeout', async () => {
+    class RelaySuccessPC {
+      constructor() {
+        this.iceGatheringState = 'gathering';
+        this.onicecandidate = null;
+        this.onicecandidateerror = null;
+        this.onicegatheringstatechange = null;
+      }
+      createDataChannel() {}
+      async createOffer() { return { type: 'offer', sdp: SAMPLE_OFFER_SDP }; }
+      async setLocalDescription() {
+        queueMicrotask(() => {
+          this.onicecandidate?.({
+            candidate: {
+              type: 'relay',
+              protocol: 'udp',
+              candidate: 'candidate:1 1 udp 16777215 198.51.100.1 40000 typ relay',
+            },
+          });
+        });
+      }
+      close() {}
+    }
+
+    const okRes = await testTurnServer(
+      { turnUrl: 'turn:turn.example.com:3478', turnUser: 'u', turnPass: 'p' },
+      { PeerConnectionImpl: RelaySuccessPC, timeoutMs: 500 },
+    );
+    expect(okRes.ok).toBe(true);
+    expect(okRes.relayCount).toBe(1);
+    expect(okRes.protocols).toEqual(['udp']);
+
+    class AuthErrorPC extends RelaySuccessPC {
+      async setLocalDescription() {
+        queueMicrotask(() => {
+          this.onicecandidateerror?.({ errorCode: 401, errorText: 'Unauthorized', url: 'turn:turn.example.com:3478' });
+          this.iceGatheringState = 'complete';
+          this.onicegatheringstatechange?.();
+        });
+      }
+    }
+
+    const authRes = await testTurnServer(
+      { turnUrl: 'turn:turn.example.com:3478', turnUser: 'u', turnPass: 'bad' },
+      { PeerConnectionImpl: AuthErrorPC, timeoutMs: 500 },
+    );
+    expect(authRes.ok).toBe(false);
+    expect(authRes.errorCode).toBe(401);
+    expect(authRes.message).toMatch(/401/);
+
+    class TimeoutPC extends RelaySuccessPC {
+      async setLocalDescription() {}
+    }
+
+    const timeoutRes = await testTurnServer(
+      { turnUrl: 'turn:turn.example.com:3478', turnUser: 'u', turnPass: 'p' },
+      { PeerConnectionImpl: TimeoutPC, timeoutMs: 40 },
+    );
+    expect(timeoutRes.ok).toBe(false);
+    expect(timeoutRes.errorCode).toBe('TIMEOUT');
+  });
+});
+
+describe('NostrSignaling reliability & relay diagnostics', () => {
+  it('excludes dead relay.damus.io and logs OK false, CLOSED, and NOTICE frames', async () => {
+    expect(DEFAULT_NOSTR_RELAYS).not.toContain('wss://relay.damus.io');
+
+    const logs = [];
+    const secret = await generateRoomSecret();
+    const { MockWebSocket, clients } = createMockRelayHub();
+    const sig = new NostrSignaling({
+      roomId: secret.roomId,
+      pskBytes: secret.pskBytes,
+      role: 'initiator',
+      relays: ['wss://relay-a.test'],
+      WebSocketImpl: MockWebSocket,
+      onLog: (lvl, msg) => logs.push({ lvl, msg }),
+    });
+
+    await sig.connect();
+    const [ws] = [...clients];
+    ws.onmessage({ data: JSON.stringify(['OK', 'abc', false, 'rate-limited']) });
+    ws.onmessage({ data: JSON.stringify(['CLOSED', 'sub1', 'restricted']) });
+    ws.onmessage({ data: JSON.stringify(['NOTICE', 'maintenance soon']) });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(logs.some((l) => l.lvl === 'warn' && l.msg.includes('rate-limited'))).toBe(true);
+    expect(logs.some((l) => l.lvl === 'warn' && l.msg.includes('restricted'))).toBe(true);
+    expect(logs.some((l) => l.lvl === 'info' && l.msg.includes('maintenance soon'))).toBe(true);
+    sig.destroy();
+  });
+});
+
+describe('WebRTCTransport race & error regressions', () => {
+  it('invokes onOpen when responder ondatachannel delivers an already-open DataChannel', async () => {
+    const { MockRTCPeerConnection } = createMockPeerConnectionPair();
+    let openCalls = 0;
+    const transport = new WebRTCTransport({
+      iceConfig: buildIceConfig(),
+      isInitiator: false,
+      PeerConnectionImpl: MockRTCPeerConnection,
+      onOpen: () => { openCalls += 1; },
+    });
+
+    const alreadyOpenDc = {
+      label: 'pawn',
+      readyState: 'open',
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      close() { this.readyState = 'closed'; },
+    };
+    transport.pc.ondatachannel({ channel: alreadyOpenDc });
+    await new Promise((r) => queueMicrotask(r));
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(openCalls).toBe(1);
+    expect(transport.hasOpenedOnce).toBe(true);
+    transport.close();
+  });
+
+  it('batches local ICE candidates during offer creation, handles ice-batch, ignores duplicate answer, emits initial-failed & onIceError', async () => {
+    const { MockRTCPeerConnection } = createMockPeerConnectionPair();
+    const signals = [];
+    const states = [];
+    const iceErrors = [];
+    const addedCandidates = [];
+
+    const transport = new WebRTCTransport({
+      iceConfig: buildIceConfig(),
+      isInitiator: true,
+      trickle: true,
+      PeerConnectionImpl: MockRTCPeerConnection,
+      onSignal: (s) => signals.push(s),
+      onStateChange: (st) => states.push(st),
+      onIceError: (e) => iceErrors.push(e),
+    });
+
+    transport.pc.addIceCandidate = async (c) => { addedCandidates.push(c); };
+
+    // Simulate ICE candidates firing while createOffer() holds them
+    await transport.createOffer();
+    transport.pc.onicecandidate({ candidate: { candidate: 'c1', sdpMid: '0', sdpMLineIndex: 0 } });
+    transport.pc.onicecandidate({ candidate: { candidate: 'c2', sdpMid: '0', sdpMLineIndex: 0 } });
+    expect(signals).toHaveLength(0);
+
+    transport.releaseLocalIce();
+    expect(signals).toHaveLength(1);
+    expect(signals[0].type).toBe('ice-batch');
+    expect(signals[0].candidates).toHaveLength(2);
+
+    // Handle remote ice-batch before remoteDescription -> queued, then flushed after answer
+    await transport.handleSignal({
+      type: 'ice-batch',
+      candidates: [{ candidate: 'r1' }, { candidate: 'r2' }],
+    });
+    expect(addedCandidates).toHaveLength(0);
+
+    await transport.handleSignal({ type: 'answer', sdp: SAMPLE_ANSWER_SDP });
+    expect(addedCandidates).toEqual([{ candidate: 'r1' }, { candidate: 'r2' }]);
+
+    // Duplicate answer in stable state must not throw
+    await expect(
+      transport.handleSignal({ type: 'answer', sdp: SAMPLE_ANSWER_SDP }),
+    ).resolves.toBeUndefined();
+
+    // ICE candidate error propagates to onIceError
+    transport.pc.onicecandidateerror({
+      errorCode: 401,
+      errorText: 'Unauthorized',
+      url: 'turn:relay.example.com:3478',
+    });
+    expect(iceErrors).toHaveLength(1);
+    expect(iceErrors[0].errorCode).toBe(401);
+    expect(iceErrors[0].isTurn).toBe(true);
+
+    // Failure before hasOpenedOnce emits initial-failed and does NOT trigger restartIce
+    const restartSpy = vi.spyOn(transport, 'restartIce');
+    transport.pc.iceConnectionState = 'failed';
+    transport.pc.oniceconnectionstatechange();
+    expect(states).toContain('initial-failed');
+    expect(restartSpy).not.toHaveBeenCalled();
+
+    transport.close();
+  });
+});
+
+describe('PawnSession race & bfcache regressions', () => {
+  it('buffers early ICE candidates before offer arrives, retries offer on ready after cooldown, and preserves session on persisted pagehide', async () => {
+    const hub = createMockRelayHub();
+    const { MockRTCPeerConnection } = createMockPeerConnectionPair();
+
+    const listeners = new Map();
+    const origWindow = globalThis.window;
+    try {
+      globalThis.window = {
+        location: { protocol: 'https:', origin: 'https://pawn.test', pathname: '/' },
+        addEventListener: (ev, fn) => listeners.set(ev, fn),
+        removeEventListener: (ev) => listeners.delete(ev),
+      };
+
+      const guest = new PawnSession({
+        WebSocketImpl: hub.MockWebSocket,
+        PeerConnectionImpl: MockRTCPeerConnection,
+      });
+      guest.setNetworkConfig({ relays: ['wss://relay.test'] });
+      const secret = await generateRoomSecret();
+      await guest.joinRoom({ roomId: secret.roomId, pskB64: secret.pskB64 });
+
+      // Early ice-batch before offer must be buffered
+      await guest._handleNostrSignal('ice-batch', {
+        candidates: [{ candidate: 'early-1' }, { candidate: 'early-2' }],
+      });
+      expect(guest._transport).toBeNull();
+      expect(guest._pendingRemoteIce).toHaveLength(2);
+
+      // Persisted pagehide (mobile bfcache) must NOT burn the session
+      const pagehideFn = listeners.get('pagehide');
+      expect(typeof pagehideFn).toBe('function');
+      pagehideFn({ persisted: true });
+      expect(guest._burned).toBe(false);
+
+      // Host retries offer on ready after cooldown
+      const host = new PawnSession({
+        WebSocketImpl: hub.MockWebSocket,
+        PeerConnectionImpl: MockRTCPeerConnection,
+      });
+      host.setNetworkConfig({ relays: ['wss://relay.test'] });
+      await host.createRoom();
+      const sendSpy = vi.spyOn(host._signaling, 'send');
+
+      await host._handleNostrSignal('ready', { v: 1 });
+      expect(sendSpy.mock.calls.filter(([t]) => t === 'offer')).toHaveLength(1);
+
+      // Simulate cooldown elapsed and retry ready arriving
+      host._lastOfferSentAt = Date.now() - 3500;
+      await host._handleNostrSignal('ready', { v: 1 });
+      expect(sendSpy.mock.calls.filter(([t]) => t === 'offer')).toHaveLength(2);
+
+      // Non-persisted pagehide burns cleanly
+      pagehideFn({ persisted: false });
+      expect(guest._burned).toBe(true);
+      host.burn();
+    } finally {
+      globalThis.window = origWindow;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. TURN Auth Secret (HMAC-SHA1) & Tier-3 Serverless Relay Fallback
+// ---------------------------------------------------------------------------
+
+function createBlockedPeerConnectionClass(instances = []) {
+  return class BlockedRTCPeerConnection {
+    constructor(iceConfig) {
+      this.iceConfig = iceConfig;
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.signalingState = 'stable';
+      this.iceGatheringState = 'complete';
+      this.iceConnectionState = 'new';
+      this.connectionState = 'new';
+      this.ondatachannel = null;
+      this.onicecandidate = null;
+      this.onicecandidateerror = null;
+      this.onnegotiationneeded = null;
+      this.oniceconnectionstatechange = null;
+      this.onconnectionstatechange = null;
+      instances.push(this);
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    createDataChannel(label) {
+      return {
+        label,
+        readyState: 'connecting',
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        close() { this.readyState = 'closed'; },
+      };
+    }
+    async createOffer() { return { type: 'offer', sdp: SAMPLE_OFFER_SDP }; }
+    async createAnswer() { return { type: 'answer', sdp: SAMPLE_ANSWER_SDP }; }
+    async setLocalDescription(d) {
+      this.localDescription = d || { type: 'offer', sdp: SAMPLE_OFFER_SDP };
+      this.signalingState = this.localDescription.type === 'offer' ? 'have-local-offer' : 'stable';
+    }
+    async setRemoteDescription(d) {
+      this.remoteDescription = d;
+      this.signalingState = d.type === 'offer' ? 'have-remote-offer' : 'stable';
+    }
+    async addIceCandidate() {}
+    restartIce() {}
+    async getStats() { return new Map(); }
+    close() { this.connectionState = 'closed'; }
+  };
+}
+
+describe('TURN Auth Secret (coturn use-auth-secret) & resolveIceConfig', () => {
+  it('generates HMAC-SHA1 REST credentials matching RFC/coturn format and resolves iceConfig', async () => {
+    const creds = await generateTurnRestCredentials('my-super-secret', { label: 'pawn', ttlSeconds: 3600 });
+    expect(creds.username).toMatch(/^\d+:pawn$/);
+    expect(creds.credential.length).toBeGreaterThanOrEqual(24);
+    expect(creds.expiresAt).toBeGreaterThan(Date.now());
+
+    // Verify exact HMAC-SHA1 base64 match using node:crypto
+    const { createHmac } = await import('node:crypto');
+    const expected = createHmac('sha1', 'my-super-secret').update(creds.username).digest('base64');
+    expect(creds.credential).toBe(expected);
+
+    const cfg = await resolveIceConfig({
+      turnUrl: 'turn:relay.example.com:3478',
+      turnAuthMode: 'secret',
+      turnSecret: 'my-super-secret',
+    });
+    expect(cfg.iceServers).toHaveLength(2);
+    expect(cfg.iceServers[1].username).toMatch(/^\d+:pawn$/);
+    expect(cfg.iceServers[1].credential).toBe(
+      createHmac('sha1', 'my-super-secret').update(cfg.iceServers[1].username).digest('base64'),
+    );
+
+    await expect(
+      resolveIceConfig({ turnUrl: 'turn:relay.example.com:3478', turnAuthMode: 'secret', turnSecret: '' }),
+    ).rejects.toThrow(/Auth Secret/i);
+  });
+});
+
+describe('Tier-3 Serverless Relay Fallback (VPN / 4G / 5G)', () => {
+  it('auto-falls back when WebRTC hits initial-failed, completes E2EE handshake, exchanges messages, ACK, RTT, and burns cleanly', async () => {
+    const hub = createMockRelayHub();
+    const pcs = [];
+    const BlockedPC = createBlockedPeerConnectionClass(pcs);
+
+    const host = new PawnSession({ WebSocketImpl: hub.MockWebSocket, PeerConnectionImpl: BlockedPC });
+    const guest = new PawnSession({ WebSocketImpl: hub.MockWebSocket, PeerConnectionImpl: BlockedPC });
+    host.setNetworkConfig({ relays: ['wss://relay.test'] });
+    guest.setNetworkConfig({ relays: ['wss://relay.test'] });
+
+    let hostSec = null;
+    let guestSec = null;
+    let hostRoute = null;
+    const guestMsgs = [];
+    const hostMsgs = [];
+    const hostAcks = [];
+    host.on('security', (s) => { hostSec = s; });
+    guest.on('security', (s) => { guestSec = s; });
+    host.on('route', (r) => { hostRoute = r; });
+    guest.on('message', (m) => guestMsgs.push(m));
+    host.on('message', (m) => hostMsgs.push(m));
+    host.on('ack', (a) => hostAcks.push(a));
+
+    const room = await host.createRoom();
+    await guest.joinRoom(parseInviteHash(room.inviteHash));
+
+    await vi.waitFor(() => {
+      expect(pcs.length).toBeGreaterThanOrEqual(2);
+    }, { timeout: 2000 });
+
+    // Simulate VPN / symmetric NAT blocking ICE on guest first (asymmetric failure)
+    pcs[1].iceConnectionState = 'failed';
+    pcs[1].oniceconnectionstatechange();
+
+    await vi.waitFor(() => {
+      expect(hostSec).not.toBeNull();
+      expect(guestSec).not.toBeNull();
+    }, { timeout: 3000 });
+
+    expect(FALLBACK_DTLS_TAG).toBe('RELAY-E2EE-v1');
+    expect(hostSec.fingerprint).toBe(guestSec.fingerprint);
+    expect(hostSec.emojis).toEqual(guestSec.emojis);
+    expect(hostRoute?.route).toBe('nostr-relay');
+
+    // Exchange bidirectional Double Ratchet messages + ACK
+    const sent = await host.sendMessage('Hola sobre VPN + 4G!', { ephSeconds: 30 });
+    await vi.waitFor(() => expect(guestMsgs).toHaveLength(1), { timeout: 2000 });
+    expect(guestMsgs[0].text).toBe('Hola sobre VPN + 4G!');
+    guest.sendAck(sent.id);
+    await vi.waitFor(() => expect(hostAcks).toEqual([{ id: sent.id }]), { timeout: 2000 });
+
+    await guest.sendMessage('Respuesta segura ok', { ephSeconds: 0 });
+    await vi.waitFor(() => expect(hostMsgs).toHaveLength(1), { timeout: 2000 });
+    expect(hostMsgs[0].text).toBe('Respuesta segura ok');
+
+    host.burn();
+    guest.burn();
+    expect(hub.clients.size).toBe(0);
+  });
+
+  it('auto-falls back on WebRTC blackhole timeout', async () => {
+    const hub = createMockRelayHub();
+    const BlockedPC = createBlockedPeerConnectionClass();
+
+    const host = new PawnSession({
+      WebSocketImpl: hub.MockWebSocket,
+      PeerConnectionImpl: BlockedPC,
+      webrtcFallbackTimeoutMs: 120,
+    });
+    const guest = new PawnSession({
+      WebSocketImpl: hub.MockWebSocket,
+      PeerConnectionImpl: BlockedPC,
+      webrtcFallbackTimeoutMs: 120,
+    });
+    host.setNetworkConfig({ relays: ['wss://relay.test'] });
+    guest.setNetworkConfig({ relays: ['wss://relay.test'] });
+
+    let hostSec = null;
+    let guestSec = null;
+    host.on('security', (s) => { hostSec = s; });
+    guest.on('security', (s) => { guestSec = s; });
+
+    const room = await host.createRoom();
+    await guest.joinRoom(parseInviteHash(room.inviteHash));
+
+    await vi.waitFor(() => {
+      expect(hostSec).not.toBeNull();
+      expect(guestSec).not.toBeNull();
+    }, { timeout: 3000 });
+
+    expect(hostSec.fingerprint).toBe(guestSec.fingerprint);
+    host.burn();
+    guest.burn();
+  });
+
+  it('connects immediately via preferRelayFallback without creating any RTCPeerConnection', async () => {
+    const hub = createMockRelayHub();
+    const pcs = [];
+    const BlockedPC = createBlockedPeerConnectionClass(pcs);
+
+    const host = new PawnSession({ WebSocketImpl: hub.MockWebSocket, PeerConnectionImpl: BlockedPC });
+    const guest = new PawnSession({ WebSocketImpl: hub.MockWebSocket, PeerConnectionImpl: BlockedPC });
+    host.setNetworkConfig({ relays: ['wss://relay.test'], preferRelayFallback: true });
+    guest.setNetworkConfig({ relays: ['wss://relay.test'], preferRelayFallback: true });
+
+    let hostSec = null;
+    let guestSec = null;
+    host.on('security', (s) => { hostSec = s; });
+    guest.on('security', (s) => { guestSec = s; });
+
+    const room = await host.createRoom();
+    await guest.joinRoom(parseInviteHash(room.inviteHash));
+
+    await vi.waitFor(() => {
+      expect(hostSec).not.toBeNull();
+      expect(guestSec).not.toBeNull();
+    }, { timeout: 3000 });
+
+    expect(pcs).toHaveLength(0);
+    expect(hostSec.fingerprint).toBe(guestSec.fingerprint);
+    host.burn();
+    guest.burn();
+  });
+
+  it('strictly refuses fallback when forceRelay is true and emits ICE_FAILED', async () => {
+    const hub = createMockRelayHub();
+    const pcs = [];
+    const BlockedPC = createBlockedPeerConnectionClass(pcs);
+
+    const host = new PawnSession({
+      WebSocketImpl: hub.MockWebSocket,
+      PeerConnectionImpl: BlockedPC,
+      webrtcFallbackTimeoutMs: 80,
+    });
+    const guest = new PawnSession({
+      WebSocketImpl: hub.MockWebSocket,
+      PeerConnectionImpl: BlockedPC,
+      webrtcFallbackTimeoutMs: 80,
+    });
+    host.setNetworkConfig({
+      turnUrl: 'turn:relay.example.com:3478',
+      turnUser: 'u',
+      turnPass: 'p',
+      forceRelay: true,
+      relays: ['wss://relay.test'],
+    });
+    guest.setNetworkConfig({
+      turnUrl: 'turn:relay.example.com:3478',
+      turnUser: 'u',
+      turnPass: 'p',
+      forceRelay: true,
+      relays: ['wss://relay.test'],
+    });
+
+    const hostErrors = [];
+    host.on('error', (e) => hostErrors.push(e));
+
+    const room = await host.createRoom();
+    await guest.joinRoom(parseInviteHash(room.inviteHash));
+
+    await vi.waitFor(() => expect(pcs.length).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    pcs[0].iceConnectionState = 'failed';
+    pcs[0].oniceconnectionstatechange();
+
+    await vi.waitFor(() => {
+      expect(hostErrors.some((e) => e.code === 'ICE_FAILED')).toBe(true);
+    }, { timeout: 1500 });
+    expect(host._isFallbackTransport).toBe(false);
+
+    host.burn();
+    guest.burn();
+  });
+});
+
+

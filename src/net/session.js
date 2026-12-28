@@ -16,11 +16,19 @@ import {
   generateRoomSecret,
   HandshakeSession,
 } from '../crypto/index.js';
-import { buildIceConfig, buildTurnUrls, redactLog } from './ice.js';
+import {
+  buildIceConfig,
+  buildTurnUrls,
+  generateTurnRestCredentials,
+  resolveIceConfig,
+  redactLog,
+} from './ice.js';
 import { DEFAULT_NOSTR_RELAYS, NostrSignaling } from './nostr-signaling.js';
+import { NostrFallbackTransport } from './nostr-transport.js';
 import { encodeOfflineToken, decodeOfflineToken } from './offline-signaling.js';
 import { WebRTCTransport } from './webrtc.js';
 
+export const DEFAULT_WEBRTC_FALLBACK_TIMEOUT_MS = 7000;
 export const MSG_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{4,64}$/;
 const PSK_B64_REGEX = /^[a-zA-Z0-9_-]{16,128}$/;
@@ -78,10 +86,15 @@ export class PawnSession {
    * @param {object} [options]
    * @param {typeof WebSocket} [options.WebSocketImpl]
    * @param {typeof RTCPeerConnection} [options.PeerConnectionImpl]
+   * @param {number} [options.webrtcFallbackTimeoutMs=7000]
    */
   constructor(options = {}) {
     this._WebSocketImpl = options.WebSocketImpl || globalThis.WebSocket;
     this._PeerConnectionImpl = options.PeerConnectionImpl || globalThis.RTCPeerConnection;
+    this._webrtcFallbackTimeoutMs =
+      typeof options.webrtcFallbackTimeoutMs === 'number' && options.webrtcFallbackTimeoutMs > 0
+        ? options.webrtcFallbackTimeoutMs
+        : DEFAULT_WEBRTC_FALLBACK_TIMEOUT_MS;
 
     this._listeners = new Map();
     this._stage = 'idle';
@@ -92,10 +105,14 @@ export class PawnSession {
     // Network config (in-memory only, never persisted)
     this._netConfig = {
       turnUrl: '',
+      turnAuthMode: 'static', // 'static' | 'secret'
       turnUser: '',
       turnPass: '',
+      turnSecret: '',
       forceRelay: false,
       shareTurnWithPeer: false,
+      allowRelayFallback: true,
+      preferRelayFallback: false,
       relays: [...DEFAULT_NOSTR_RELAYS],
     };
 
@@ -110,12 +127,25 @@ export class PawnSession {
     this._ratchet = null;
     this._sas = null;
     this._readyRetryTimer = null;
+    this._fallbackTimer = null;
+    this._fallbackRetryTimer = null;
+    this._isFallbackTransport = false;
+    this._fallbackRequested = false;
     this._offerSent = false;
+    this._lastOfferPayload = null;
+    this._lastOfferSentAt = 0;
+    this._answerReceived = false;
+    this._turnAuthFailed = false;
+    this._pendingRemoteIce = [];
+    this._gatheredLocalIce = [];
     this._pendingHandshakeMsgs = [];
+    this._handshakeQueue = Promise.resolve();
 
-    // Automatic teardown on pagehide
-    this._onPageHide = () => {
-      this.burn();
+    // Automatic teardown on pagehide (skip when entering mobile bfcache)
+    this._onPageHide = (event) => {
+      if (!event?.persisted) {
+        this.burn();
+      }
     };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('pagehide', this._onPageHide);
@@ -180,35 +210,76 @@ export class PawnSession {
    * @param {object} config
    */
   setNetworkConfig(config = {}) {
+    const turnAuthMode =
+      config.turnAuthMode === 'secret' || config.turnAuthMode === 'static'
+        ? config.turnAuthMode
+        : this._netConfig.turnAuthMode;
+
     const next = {
       turnUrl: typeof config.turnUrl === 'string' ? config.turnUrl.trim() : this._netConfig.turnUrl,
+      turnAuthMode,
       turnUser: typeof config.turnUser === 'string' ? config.turnUser : this._netConfig.turnUser,
       turnPass: typeof config.turnPass === 'string' ? config.turnPass : this._netConfig.turnPass,
+      turnSecret:
+        typeof config.turnSecret === 'string' ? config.turnSecret : this._netConfig.turnSecret,
       forceRelay:
         typeof config.forceRelay === 'boolean' ? config.forceRelay : this._netConfig.forceRelay,
       shareTurnWithPeer:
         typeof config.shareTurnWithPeer === 'boolean'
           ? config.shareTurnWithPeer
           : this._netConfig.shareTurnWithPeer,
+      allowRelayFallback:
+        typeof config.allowRelayFallback === 'boolean'
+          ? config.allowRelayFallback
+          : this._netConfig.allowRelayFallback,
+      preferRelayFallback:
+        typeof config.preferRelayFallback === 'boolean'
+          ? config.preferRelayFallback
+          : this._netConfig.preferRelayFallback,
       relays:
         Array.isArray(config.relays) && config.relays.length > 0
           ? [...config.relays]
           : this._netConfig.relays,
     };
 
-    // Fail fast if forceRelay is enabled without a valid TURN server
+    // Fail fast if forceRelay is enabled without a valid TURN server / credentials or secret
     if (next.forceRelay) {
-      buildIceConfig(next);
+      if (next.turnAuthMode === 'secret') {
+        const urls = buildTurnUrls(next.turnUrl);
+        if (urls.length === 0) {
+          buildIceConfig({ ...next, turnUrl: '' }); // throws Force Relay message
+        }
+        if (!next.turnSecret || !next.turnSecret.trim()) {
+          throw new Error(
+            'El modo Auth Secret requiere el secreto compartido (static-auth-secret) de coturn.',
+          );
+        }
+      } else {
+        buildIceConfig(next);
+      }
     }
 
     this._netConfig = next;
     this._log('info', 'Configuración de red actualizada');
   }
 
-  _getSharedTurnPayload() {
+  async _getSharedTurnPayload() {
     if (!this._netConfig.shareTurnWithPeer) return undefined;
     const urls = buildTurnUrls(this._netConfig.turnUrl);
     if (urls.length === 0) return undefined;
+
+    // Never share raw static-auth-secret with peers; derive short-lived HMAC-SHA1 credentials
+    if (this._netConfig.turnAuthMode === 'secret') {
+      if (!this._netConfig.turnSecret || !this._netConfig.turnSecret.trim()) return undefined;
+      const derived = await generateTurnRestCredentials(this._netConfig.turnSecret.trim());
+      return {
+        turnUrl: this._netConfig.turnUrl,
+        turnUser: derived.username,
+        turnPass: derived.credential,
+      };
+    }
+
+    if (!this._netConfig.turnUser.trim() || !this._netConfig.turnPass) return undefined;
     return {
       turnUrl: this._netConfig.turnUrl,
       turnUser: this._netConfig.turnUser,
@@ -225,6 +296,7 @@ export class PawnSession {
     this._netConfig = {
       ...this._netConfig,
       turnUrl: turn.turnUrl,
+      turnAuthMode: 'static',
       turnUser: typeof turn.turnUser === 'string' ? turn.turnUser : '',
       turnPass: typeof turn.turnPass === 'string' ? turn.turnPass : '',
     };
@@ -233,6 +305,7 @@ export class PawnSession {
 
   _resetActiveConnection() {
     this._stopReadyRetry();
+    this._stopFallbackTimers();
     if (this._signaling) {
       this._signaling.destroy();
       this._signaling = null;
@@ -254,9 +327,18 @@ export class PawnSession {
       this._pskBytes = null;
     }
     this._handshakeCompleted = false;
+    this._isFallbackTransport = false;
+    this._fallbackRequested = false;
     this._sas = null;
     this._offerSent = false;
+    this._lastOfferPayload = null;
+    this._lastOfferSentAt = 0;
+    this._answerReceived = false;
+    this._turnAuthFailed = false;
+    this._pendingRemoteIce = [];
+    this._gatheredLocalIce = [];
     this._pendingHandshakeMsgs = [];
+    this._handshakeQueue = Promise.resolve();
     this._burned = false;
   }
 
@@ -267,18 +349,186 @@ export class PawnSession {
     }
   }
 
-  _createTransport({ isInitiator, trickle }) {
-    const iceConfig = buildIceConfig(this._netConfig);
+  _stopFallbackTimers() {
+    if (this._fallbackTimer !== null) {
+      clearTimeout(this._fallbackTimer);
+      this._fallbackTimer = null;
+    }
+    if (this._fallbackRetryTimer !== null) {
+      clearInterval(this._fallbackRetryTimer);
+      this._fallbackRetryTimer = null;
+    }
+  }
+
+  _canUseRelayFallback() {
+    return (
+      this._mode === 'nostr' &&
+      !this._burned &&
+      !this._handshakeCompleted &&
+      !this._netConfig.forceRelay &&
+      this._netConfig.allowRelayFallback !== false
+    );
+  }
+
+  _armWebRTCFallbackTimer() {
+    if (this._fallbackTimer !== null) {
+      clearTimeout(this._fallbackTimer);
+      this._fallbackTimer = null;
+    }
+    if (!this._canUseRelayFallback() || this._isFallbackTransport) return;
+    this._fallbackTimer = setTimeout(() => {
+      this._fallbackTimer = null;
+      if (!this._handshakeCompleted && !this._isFallbackTransport && !this._burned) {
+        this._log(
+          'warn',
+          `WebRTC P2P no conectó en ${Math.round(this._webrtcFallbackTimeoutMs / 1000)}s; activando Relay Efímero E2EE`,
+        );
+        this._activateRelayFallback('timeout').catch((err) => {
+          this._emitError('FALLBACK_ERROR', err?.message || 'Error activando Relay Efímero');
+        });
+      }
+    }, this._webrtcFallbackTimeoutMs);
+  }
+
+  async _activateRelayFallback(reason = 'fallback', { peerInitiated = false } = {}) {
+    if (this._burned || this._handshakeCompleted || !this._signaling) return;
+    if (this._netConfig.forceRelay) return;
+
+    this._stopReadyRetry();
+    if (this._fallbackTimer !== null) {
+      clearTimeout(this._fallbackTimer);
+      this._fallbackTimer = null;
+    }
+
+    if (!this._isFallbackTransport) {
+      if (this._transport) {
+        this._transport.close();
+        this._transport = null;
+      }
+      this._isFallbackTransport = true;
+      this._setStage('connecting', 'P2P bloqueado (VPN/4G) — activando Relay Efímero E2EE...');
+
+      const fallbackTransport = new NostrFallbackTransport({
+        signaling: this._signaling,
+        isInitiator: this._isInitiator,
+        onOpen: ({ reconnected }) => {
+          this._handleTransportOpen({ reconnected }).catch((err) => {
+            this._emitError('HANDSHAKE_ERROR', err?.message || 'Error en handshake');
+          });
+        },
+        onMessage: (msg) => {
+          this._handleDataChannelMessage(msg).catch((err) => {
+            this._emitError('MESSAGE_ERROR', err?.message || 'Error procesando mensaje');
+          });
+        },
+        onStateChange: (state) => {
+          if (this._burned) return;
+          if (state === 'reconnecting') {
+            this._setStage('reconnecting', 'Reconectando Relay Efímero...');
+          } else if (state === 'disconnected' || state === 'failed') {
+            this._setStage('disconnected', 'Conexión interrumpida');
+          } else if (state === 'connected' && this._handshakeCompleted) {
+            this._setStage('connected', 'Conectado (Relay Efímero E2EE)');
+          }
+        },
+        onRoute: (stats) => {
+          this._emit('route', stats);
+        },
+        onLog: (level, message) => {
+          this._log(level, message);
+        },
+      });
+
+      this._transport = fallbackTransport;
+      this._signaling.setRelayStatusListener((status) => {
+        fallbackTransport.handleRelayStatus(status);
+      });
+
+      if (!this._signaling.hasOpenRelay()) {
+        await this._signaling.reconnect();
+      }
+    }
+
+    if (!this._isInitiator) {
+      // Responder enters AWAITING_COMMIT immediately so COMMIT is never missed
+      this._transport.start();
+      if (peerInitiated) {
+        await this._signaling.send('fallback-ready', { v: 1 });
+      } else if (!this._fallbackRequested) {
+        this._fallbackRequested = true;
+        await this._signaling.send('fallback', { reason });
+        this._startFallbackRetry(reason);
+      }
+      return;
+    }
+
+    // Initiator: wait for peer acknowledgment before sending COMMIT
+    if (peerInitiated) {
+      if (this._fallbackRetryTimer !== null) {
+        clearInterval(this._fallbackRetryTimer);
+        this._fallbackRetryTimer = null;
+      }
+      await this._signaling.send('fallback-ready', { v: 1 });
+      this._transport.start();
+    } else if (!this._fallbackRequested) {
+      this._fallbackRequested = true;
+      await this._signaling.send('fallback', { reason });
+      this._startFallbackRetry(reason);
+    }
+  }
+
+  _startFallbackRetry(reason) {
+    if (this._fallbackRetryTimer !== null) {
+      clearInterval(this._fallbackRetryTimer);
+    }
+    let attempts = 0;
+    this._fallbackRetryTimer = setInterval(() => {
+      attempts++;
+      if (this._burned || this._handshakeCompleted || this._handshake || attempts >= 8) {
+        clearInterval(this._fallbackRetryTimer);
+        this._fallbackRetryTimer = null;
+        return;
+      }
+      this._signaling?.send('fallback', { reason }).catch(() => {});
+    }, 1500);
+  }
+
+  async _createTransport({ isInitiator, trickle }) {
+    const iceConfig = await resolveIceConfig(this._netConfig);
     return new WebRTCTransport({
       iceConfig,
       isInitiator,
       trickle,
       PeerConnectionImpl: this._PeerConnectionImpl,
       onSignal: (sig) => {
-        if (this._mode === 'nostr' && this._signaling) {
+        if ((sig.type === 'ice' || sig.type === 'ice-batch') && !this._handshakeCompleted) {
+          const list = sig.type === 'ice-batch' ? sig.candidates : [sig.candidate];
+          for (const c of list || []) {
+            if (c && this._gatheredLocalIce.length < 100) {
+              this._gatheredLocalIce.push(c);
+            }
+          }
+        }
+        if (this._mode === 'nostr' && this._signaling && !this._isFallbackTransport) {
           this._signaling.send(sig.type, sig).catch((err) => {
             this._log('warn', `Error enviando señal Nostr: ${err?.message || err}`);
           });
+        }
+      },
+      onIceError: (errInfo) => {
+        if (errInfo?.errorCode === 401 && errInfo.isTurn && !this._turnAuthFailed) {
+          this._turnAuthFailed = true;
+          if (this._canUseRelayFallback()) {
+            this._log(
+              'warn',
+              'Credenciales TURN rechazadas (401); si P2P falla se activará Relay Efímero E2EE automáticamente.',
+            );
+          } else {
+            this._emitError(
+              'TURN_AUTH_ERROR',
+              'Credenciales TURN rechazadas (401). Revisa usuario y contraseña en ⚙ Red.',
+            );
+          }
         }
       },
       onOpen: ({ reconnected }) => {
@@ -292,8 +542,27 @@ export class PawnSession {
         });
       },
       onStateChange: (state) => {
-        if (this._burned) return;
-        if (state === 'reconnecting') {
+        if (this._burned || this._isFallbackTransport) return;
+        if (state === 'initial-failed') {
+          if (this._canUseRelayFallback()) {
+            this._log('warn', 'WebRTC P2P bloqueado (VPN/NAT); activando Relay Efímero E2EE...');
+            this._activateRelayFallback('ice-failed').catch((err) => {
+              this._emitError('FALLBACK_ERROR', err?.message || 'Error activando Relay Efímero');
+            });
+            return;
+          }
+          let errMsg;
+          if (this._turnAuthFailed) {
+            errMsg = 'Error de autenticación TURN (401). Revisa usuario y contraseña.';
+          } else if (buildTurnUrls(this._netConfig.turnUrl).length > 0) {
+            errMsg =
+              'No se pudo conectar mediante el servidor TURN configurado. Comprueba la URL, puerto (3478/443), credenciales y firewall.';
+          } else {
+            errMsg =
+              'No se pudo establecer conexión P2P directa (posible NAT simétrico en 4G/5G). Configura un servidor TURN en ⚙ Red.';
+          }
+          this._emitError('ICE_FAILED', errMsg);
+        } else if (state === 'reconnecting') {
           this._setStage('reconnecting', 'Reconectando transporte...');
         } else if (state === 'disconnected' || state === 'failed') {
           this._setStage('disconnected', 'Conexión interrumpida');
@@ -317,12 +586,15 @@ export class PawnSession {
   }
 
   async _handleTransportOpen({ reconnected }) {
-    // Immediately disconnect all Nostr relay WebSockets once DataChannel is open
-    if (this._signaling) {
+    this._stopReadyRetry();
+    this._stopFallbackTimers();
+
+    // Immediately disconnect all Nostr relay WebSockets when WebRTC DataChannel opens.
+    // Keep Nostr open when running on NostrFallbackTransport.
+    if (this._signaling && !this._isFallbackTransport) {
       this._signaling.close();
       this._log('info', 'Relays Nostr desconectados tras abrir DataChannel');
     }
-    this._stopReadyRetry();
 
     // Decoupled transport reconnect: NEVER reset DoubleRatchet or HandshakeSession!
     if (reconnected || this._handshakeCompleted) {
@@ -400,8 +672,11 @@ export class PawnSession {
     if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return;
 
     if (msg.t === 'COMMIT' || msg.t === 'KEY' || msg.t === 'REVEAL') {
-      await this._processHandshakeMessage(msg);
-      return;
+      const next = this._handshakeQueue.then(() => this._processHandshakeMessage(msg));
+      this._handshakeQueue = next.catch((err) => {
+        this._emitError('HANDSHAKE_ERROR', err?.message || 'Error en handshake');
+      });
+      return next;
     }
 
     if (msg.t === 'MSG') {
@@ -520,10 +795,9 @@ export class PawnSession {
     }
 
     this._resetActiveConnection();
-    // Validate ICE config early (if forceRelay is true, require valid local TURN unless host shares one?
-    // Strict security: if user explicitly enabled forceRelay without local TURN, fail fast!)
+    // Validate ICE config early (strict security: if user explicitly enabled forceRelay without local TURN, fail fast!)
     if (this._netConfig.forceRelay) {
-      buildIceConfig(this._netConfig);
+      await resolveIceConfig(this._netConfig);
     }
 
     this._mode = 'nostr';
@@ -552,10 +826,17 @@ export class PawnSession {
 
     // Announce presence and retry briefly until offer arrives
     await this._signaling.send('ready', { v: 1 });
+
+    // Instant Relay Fallback mode (VPN strict)
+    if (this._netConfig.preferRelayFallback && !this._netConfig.forceRelay) {
+      await this._activateRelayFallback('prefer-relay', { peerInitiated: false });
+      return;
+    }
+
     let attempts = 0;
     this._readyRetryTimer = setInterval(() => {
       attempts++;
-      if (this._burned || this._transport || attempts >= 10) {
+      if (this._burned || this._transport || this._isFallbackTransport || attempts >= 10) {
         this._stopReadyRetry();
         return;
       }
@@ -563,28 +844,94 @@ export class PawnSession {
     }, 2500);
   }
 
+  async _flushPendingRemoteIce() {
+    if (!this._transport || this._isFallbackTransport || this._pendingRemoteIce.length === 0) return;
+    const queued = this._pendingRemoteIce.splice(0, this._pendingRemoteIce.length);
+    await this._transport.handleSignal({ type: 'ice-batch', candidates: queued });
+  }
+
   async _handleNostrSignal(type, payload) {
     if (this._burned) return;
 
+    if (type === 'dc') {
+      if (this._isFallbackTransport && this._transport) {
+        this._transport.handleIncomingFrame(payload);
+      }
+      return;
+    }
+
+    if (type === 'fallback') {
+      if (!this._netConfig.forceRelay && !this._handshakeCompleted) {
+        await this._activateRelayFallback('peer-request', { peerInitiated: true });
+      }
+      return;
+    }
+
+    if (type === 'fallback-ready') {
+      if (this._fallbackRetryTimer !== null) {
+        clearInterval(this._fallbackRetryTimer);
+        this._fallbackRetryTimer = null;
+      }
+      if (this._isInitiator && this._isFallbackTransport && this._transport && !this._handshake) {
+        this._transport.start();
+      }
+      return;
+    }
+
     if (type === 'ready' && this._isInitiator) {
-      if (this._offerSent) return;
+      if (this._handshakeCompleted || this._answerReceived) return;
+      if (this._isFallbackTransport) {
+        // Re-announce fallback if guest retried 'ready'
+        await this._signaling.send('fallback', { reason: 'retry' });
+        return;
+      }
+      if (this._netConfig.preferRelayFallback && !this._netConfig.forceRelay) {
+        await this._activateRelayFallback('prefer-relay', { peerInitiated: false });
+        return;
+      }
+      if (this._offerSent && this._lastOfferPayload) {
+        if (Date.now() - this._lastOfferSentAt >= 3000) {
+          this._lastOfferSentAt = Date.now();
+          this._log('info', 'Reenviando oferta WebRTC tras reintento del invitado');
+          await this._signaling.send('offer', this._lastOfferPayload);
+          if (this._gatheredLocalIce.length > 0) {
+            await this._signaling.send('ice-batch', {
+              type: 'ice-batch',
+              candidates: [...this._gatheredLocalIce],
+            });
+          }
+        }
+        return;
+      }
       this._offerSent = true;
+      this._lastOfferSentAt = Date.now();
       this._setStage('connecting', 'Contacto detectado, negociando WebRTC...');
 
-      this._transport = this._createTransport({ isInitiator: true, trickle: true });
+      const created = await this._createTransport({ isInitiator: true, trickle: true });
+      if (this._burned || this._isFallbackTransport) {
+        created.close();
+        return;
+      }
+      this._transport = created;
+      this._armWebRTCFallbackTimer();
       const sdp = await this._transport.createOffer();
+      if (this._burned || this._isFallbackTransport) return;
       const offerPayload = { type: 'offer', sdp };
 
-      const sharedTurn = this._getSharedTurnPayload();
+      const sharedTurn = await this._getSharedTurnPayload();
       if (sharedTurn) {
         offerPayload.turn = sharedTurn;
       }
 
+      this._lastOfferPayload = offerPayload;
       await this._signaling.send('offer', offerPayload);
+      this._transport?.releaseLocalIce?.();
+      await this._flushPendingRemoteIce();
       return;
     }
 
     if (type === 'offer') {
+      if (this._isFallbackTransport) return;
       this._stopReadyRetry();
 
       // Propagate encrypted TURN config from host if guest hasn't configured one
@@ -594,20 +941,42 @@ export class PawnSession {
 
       if (!this._transport) {
         this._setStage('connecting', 'Aceptando oferta WebRTC...');
-        this._transport = this._createTransport({ isInitiator: false, trickle: true });
+        const created = await this._createTransport({ isInitiator: false, trickle: true });
+        if (this._burned || this._isFallbackTransport) {
+          created.close();
+          return;
+        }
+        this._transport = created;
+        this._armWebRTCFallbackTimer();
       }
 
-      await this._transport.handleSignal({ type: 'offer', sdp: payload.sdp });
+      if (!this._isFallbackTransport && this._transport) {
+        await this._transport.handleSignal({ type: 'offer', sdp: payload.sdp });
+        await this._flushPendingRemoteIce();
+      }
       return;
     }
 
-    if (type === 'answer' && this._transport) {
+    if (type === 'answer' && this._transport && !this._isFallbackTransport) {
+      this._answerReceived = true;
       await this._transport.handleSignal({ type: 'answer', sdp: payload.sdp });
       return;
     }
 
-    if (type === 'ice' && this._transport && payload?.candidate) {
-      await this._transport.handleSignal({ type: 'ice', candidate: payload.candidate });
+    if ((type === 'ice' || type === 'ice-batch') && !this._isFallbackTransport) {
+      const candidates = (type === 'ice-batch' ? payload?.candidates : [payload?.candidate])?.filter(Boolean) || [];
+      if (candidates.length === 0) return;
+
+      if (!this._transport) {
+        for (const c of candidates) {
+          if (this._pendingRemoteIce.length < 100) {
+            this._pendingRemoteIce.push(c);
+          }
+        }
+        return;
+      }
+
+      await this._transport.handleSignal({ type: 'ice-batch', candidates });
     }
   }
 
@@ -621,12 +990,12 @@ export class PawnSession {
     this._isInitiator = true;
     this._setStage('creating', 'Recopilando candidatos ICE...');
 
-    this._transport = this._createTransport({ isInitiator: true, trickle: false });
+    this._transport = await this._createTransport({ isInitiator: true, trickle: false });
     const sdp = await this._transport.createOffer();
     const token = await encodeOfflineToken({
       type: 'offer',
       sdp,
-      turn: this._getSharedTurnPayload(),
+      turn: await this._getSharedTurnPayload(),
     });
 
     this._setStage('waiting', 'Comparte la oferta y pega la respuesta');
@@ -650,7 +1019,7 @@ export class PawnSession {
     }
 
     this._setStage('connecting', 'Generando respuesta ICE...');
-    this._transport = this._createTransport({ isInitiator: false, trickle: false });
+    this._transport = await this._createTransport({ isInitiator: false, trickle: false });
     const answerSdp = await this._transport.acceptOffer(decoded.sdp);
     const token = await encodeOfflineToken({
       type: 'answer',
@@ -761,6 +1130,7 @@ export class PawnSession {
     this._netConfig.turnUrl = '';
     this._netConfig.turnUser = '';
     this._netConfig.turnPass = '';
+    this._netConfig.turnSecret = '';
     this._roomId = null;
     this._roomCode = null;
 
